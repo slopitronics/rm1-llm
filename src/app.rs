@@ -1,13 +1,16 @@
-//! The daemon's state machine (specs/app.md APP-1, ui.md, input.md IN-5..9).
+//! The daemon's state machine (specs/app.md APP-1, ui.md, input.md IN-5..9, conversation.md).
 //! Hardware is behind `Screen` and `Platform`; tests drive it with fakes.
 
 use crate::capture::Geometry;
-use crate::llm::{Image, LlmEvent};
 use crate::gesture::{Gesture, Gestures};
+use crate::ink::{self, PenFrame};
+use crate::llm::{Image, LlmEvent, Message, Part, Request, Role};
 use crate::panel::{Icon, Panel, Rect, View, changed_rows, draw_icon};
+use crate::store::{Conversation, PageKey, SavedExchange};
 use crate::text;
 use crate::touch::{Contact, CornerConfig, CornerEvent, HotCorners};
 use crate::viewer::{self, ViewPos};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const KEY_HOME: u16 = 102;
@@ -23,7 +26,7 @@ pub trait Screen {
     fn read_rect(&mut self, r: Rect) -> Vec<u8>;
     fn write_rect(&mut self, r: Rect, rgb565: &[u8]);
     fn refresh(&mut self, r: Rect, full: bool);
-    /// CV-4: fastest black-and-white refresh (A2), for redraws while a finger moves.
+    /// CV-4: fastest black-and-white refresh (A2), for redraws while a finger or the pen moves.
     fn refresh_fast(&mut self, r: Rect) {
         self.refresh(r, false);
     }
@@ -35,8 +38,19 @@ pub trait Platform {
     fn grab_keys_and_pen(&mut self, on: bool);
     fn grab_touch(&mut self, on: bool);
     /// Start a request; its events come back through `App::on_llm` tagged with `id`.
-    fn start_request(&mut self, id: u64, image: Image);
+    fn start_request(&mut self, id: u64, req: Request);
     fn cancel_request(&mut self, id: u64);
+    /// CV-15: the open document and page, if it can be told (and saving is on).
+    fn current_page(&mut self) -> Option<PageKey>;
+    fn load_conversation(&mut self, key: &PageKey) -> Option<Conversation>;
+    /// CV-14: write the conversation and these new images (encoded off the UI thread).
+    fn save_conversation(&mut self, key: &PageKey, conv: Conversation, images: Vec<(String, Image)>);
+    /// CV-17.
+    fn clear_conversation(&mut self, key: &PageKey);
+    /// Wall clock, Unix seconds (saved with each answer).
+    fn now_unix(&self) -> u64;
+    /// MemAvailable in kB, if known.
+    fn mem_available_kb(&self) -> Option<u64>;
 }
 
 #[derive(Debug, Clone)]
@@ -48,15 +62,96 @@ pub struct Settings {
     /// UI-15: auto-scroll reading speed, words per minute (0 = off) and lines per step.
     pub read_wpm: f32,
     pub scroll_lines: usize,
+    /// The first question's text (config `user_prompt`).
+    pub user_prompt: String,
+    /// Saved with each answer.
+    pub model: String,
 }
 
 /// CV-4: page-view redraws while a finger moves, at most this often.
 const VIEW_INTERVAL: Duration = Duration::from_millis(250);
+/// CV-9: live ink is refreshed at most this often (batched).
+const INK_INTERVAL: Duration = Duration::from_millis(40);
+/// CV-8: touch stays ignored this long after the pen leaves (palms lift up to ~0.8 s later).
+const PALM_AFTER: Duration = Duration::from_millis(1000);
+/// CV-8: contacts at least this big (ABS_MT_TOUCH_MAJOR) are palms; fingers are 4–14.
+const PALM_MAJOR: i32 = 20;
+/// Pen ink (question) and highlight (page view) widths and greys (CV-6, CV-10b).
+const INK_W: f32 = 4.0;
+const MARK_W: f32 = 7.0;
+const MARK_GREY: u8 = 128;
+/// Sent marks, drawn black in later views (they are "earlier ink" by then).
+const OLD_MARK_W: f32 = 5.0;
+/// Question crops: this much white around the writing.
+const INK_PAD: f32 = 24.0;
+
+/// CV-7, CV-10a: the user text of a follow-up, by what it carries.
+pub const FOLLOW_UP_BOTH: &str = "The first image is the part of the page I'm looking at, with my new marks in grey. The second is my handwritten question.";
+pub const FOLLOW_UP_INK: &str = "My follow-up question is handwritten in this image.";
+pub const FOLLOW_UP_MARKS: &str = "The image is the part of the page I'm looking at, with my new marks in grey. Explain what I marked.";
+/// CV-16: added to the first question when the page has saved questions from earlier.
+pub const RESUMED: &str = " (We talked about this page before; that conversation is above. This is the page as it is now: focus on any new marks or writing.)";
+/// APP-11: below this much free memory, don't ask (the request and page view need ~20 MB, and
+/// running out makes the kernel kill a process, possibly xochitl).
+const LOW_MEMORY_KB: u64 = 40_000;
+/// CV-17: the bin needs a second tap within this time.
+const TRASH_CONFIRM: Duration = Duration::from_secs(3);
+
+/// A finished question and answer (CV-11).
+struct Exchange {
+    /// None for a first one (the page itself was the question). Otherwise how the question
+    /// goes back to the model as text (CV-11a).
+    question: Option<String>,
+    answer: String,
+    time: u64,
+    model: String,
+    /// Saved image files that went with the question (CV-14).
+    images: Vec<String>,
+}
+
+impl Exchange {
+    fn saved(&self) -> SavedExchange {
+        SavedExchange {
+            question: self.question.clone(),
+            answer: self.answer.clone(),
+            time: self.time,
+            model: self.model.clone(),
+            images: self.images.clone(),
+        }
+    }
+
+    /// CV-16: an exchange from an earlier visit goes to the model as text only.
+    fn earlier_question(&self) -> String {
+        if let Some(q) = &self.question {
+            return q.clone();
+        }
+        let first = self.answer.trim_start().lines().next().unwrap_or("").trim();
+        if first.starts_with("Marked:") {
+            format!("[Earlier, about this page (its image then isn't repeated). You read my marks as: {first}]")
+        } else {
+            "[Earlier, about this page (its image then isn't repeated): help me understand it.]".to_string()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Target {
+    /// Pressing a button with the pen: acts on lift, if still on it.
+    Button(Icon),
+    /// Writing the question (screen coordinates).
+    Ink,
+    /// Highlighting the page view.
+    Mark,
+    Nothing,
+}
+
+struct Stroke {
+    target: Target,
+    pts: Vec<(f32, f32)>,
+}
 
 struct Active {
     id: u64,
-    /// The whole screen as it was before we drew anything (UI-12), RGB565 packed.
-    saved: Vec<u8>,
     answer: String,
     thinking: bool,
     truncated: bool,
@@ -69,12 +164,16 @@ struct Active {
     dirty: bool,
     last_draw: Option<Instant>,
     last_input: Instant,
+    /// What the panel shows now (grey, panel-sized), live ink included.
     shown: Option<Vec<u8>>,
+    /// Fast frames were drawn on the panel (live ink): the next panel redraw is a full one.
+    panel_ghosts: bool,
     touch_grabbed: bool,
     gestures: Gestures,
     // --- page view (CV-2..5)
-    /// The trigger-time snapshot, kept for the page view; converted to grey on first use.
-    raw: Option<(Vec<u8>, Geometry)>,
+    /// The trigger-time snapshot: sent with every request, and the page view's source.
+    raw: Arc<Vec<u8>>,
+    geom: Geometry,
     page_gray: Option<Vec<u8>>,
     pos: ViewPos,
     hidden: bool,
@@ -86,6 +185,39 @@ struct Active {
     /// Fast (A2) frames were drawn since the last clean one: the next clean refresh must be a
     /// full one, or the e-ink keeps their ghosts (seen on the tablet, 2026-12-06).
     ghosts: bool,
+    /// What the page view shows now (grey, view-sized), live marks included.
+    view_img: Option<Vec<u8>>,
+    // --- conversation (CV-6..12)
+    exchanges: Vec<Exchange>,
+    /// The current question was a follow-up; `Some(true)` if it came with marks.
+    follow_up: Option<bool>,
+    /// CV-12: an earlier exchange shown instead of the current one.
+    viewing: Option<usize>,
+    writing: bool,
+    /// The handwritten question, screen coordinates.
+    ink: Vec<Vec<(f32, f32)>>,
+    /// New highlights (page coordinates), and ones already sent.
+    marks: Vec<Vec<(f32, f32)>>,
+    old_marks: Vec<Vec<(f32, f32)>>,
+    stroke: Option<Stroke>,
+    /// Live ink drawn but not yet refreshed.
+    ink_refresh: Option<Rect>,
+    last_ink_flush: Option<Instant>,
+    // --- saved conversation (CV-14..17)
+    key: Option<PageKey>,
+    /// `exchanges[..loaded]` are from earlier visits: they go to the model as text only.
+    loaded: usize,
+    /// This page has a saved conversation (offer the bin).
+    on_disk: bool,
+    /// Images of the current question, not yet saved, and their file names.
+    cur_images: Vec<(String, Image)>,
+    cur_names: Vec<String>,
+    trash_armed: Option<Instant>,
+    /// A short message in the status line, until the given time.
+    notice: Option<(String, Instant)>,
+    // --- palm rejection (CV-8)
+    pen_near: bool,
+    pen_left: Option<Instant>,
 }
 
 pub struct App<S: Screen, P: Platform> {
@@ -113,14 +245,52 @@ pub fn gray_to_rgb565(gray: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Cut `r` out of a packed RGB565 image `w` pixels wide.
-fn crop(img: &[u8], w: u32, r: Rect) -> Vec<u8> {
+/// Cut `r` out of a packed image `w` pixels wide, `bpp` bytes per pixel.
+fn crop_bpp(img: &[u8], w: u32, r: Rect, bpp: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(r.area() * bpp);
+    for y in r.y..r.y + r.h {
+        let s = (y * w + r.x) as usize * bpp;
+        out.extend_from_slice(&img[s..s + r.w as usize * bpp]);
+    }
+    out
+}
+
+/// Cut `r` out of an RGB565 image whose rows are `stride` bytes apart.
+fn crop_rows(img: &[u8], stride: u32, r: Rect) -> Vec<u8> {
     let mut out = Vec::with_capacity(r.area() * 2);
     for y in r.y..r.y + r.h {
-        let s = ((y * w + r.x) * 2) as usize;
+        let s = (y * stride + r.x * 2) as usize;
         out.extend_from_slice(&img[s..s + r.w as usize * 2]);
     }
     out
+}
+
+fn union(a: Option<Rect>, b: Rect) -> Rect {
+    let Some(a) = a else { return b };
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+fn contains(r: &Rect, x: f32, y: f32, pad: f32) -> bool {
+    x >= r.x as f32 - pad && x < (r.x + r.w) as f32 + pad && y >= r.y as f32 - pad && y < (r.y + r.h) as f32 + pad
+}
+
+fn clamp_to(r: &Rect, (x, y): (f32, f32)) -> (f32, f32) {
+    (x.clamp(r.x as f32, (r.x + r.w) as f32 - 1.0), y.clamp(r.y as f32, (r.y + r.h) as f32 - 1.0))
+}
+
+fn seg_rect(a: (f32, f32), b: (f32, f32), width: f32, w: u32, h: u32) -> Option<Rect> {
+    ink::seg_bbox(a, b, width / 2.0 + 1.0, w, h).map(|(x0, y0, x1, y1)| Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// CV-11a: how an earlier follow-up goes back to the model: the model's own reading of it (its
+/// `Q:` line), since the handwriting image isn't re-sent.
+fn question_text(answer: &str, marks: bool) -> String {
+    let first = answer.trim_start().lines().next().unwrap_or("").trim();
+    let read = first.strip_prefix("Q:").map(str::trim).filter(|q| !q.is_empty()).unwrap_or("(not shown)");
+    let with = if marks { ", with new marks on a view of the page" } else { "" };
+    format!("[My handwritten follow-up question{with}. You read it as: {read}]")
 }
 
 impl<S: Screen, P: Platform> App<S, P> {
@@ -155,19 +325,30 @@ impl<S: Screen, P: Platform> App<S, P> {
                 // IN-5b: the top-left mark has done its job; put the page back under it. (The
                 // bottom-right one is inside the panel, which has already drawn over it.)
                 let r = Rect { x: 0, y: 0, w: MARK, h: MARK };
-                let data = crop(&a.saved, self.screen.size().0, r);
+                let data = crop_rows(&a.raw, a.geom.stride, r);
                 self.screen.write_rect(r, &data);
                 self.screen.refresh(r, false);
             }
             a.gestures.update(now, &self.contacts);
             return;
         }
+        // CV-8: a hand resting on the screen while writing is not a gesture.
+        // Contacts that touch down meanwhile stay ignored until they lift.
+        if a.pen_near || a.pen_left.is_some_and(|t| now.duration_since(t) < PALM_AFTER) {
+            for c in &self.contacts {
+                a.gestures.ignore(c.id);
+            }
+            return;
+        }
+        for c in self.contacts.iter().filter(|c| c.major >= PALM_MAJOR) {
+            a.gestures.ignore(c.id);
+        }
         let events = a.gestures.update(now, &self.contacts);
         if !self.contacts.is_empty() || !events.is_empty() {
             a.last_input = now;
         }
         for ev in events {
-            self.on_gesture(ev);
+            self.on_gesture(now, ev);
             if self.active.is_none() {
                 return;
             }
@@ -187,41 +368,159 @@ impl<S: Screen, P: Platform> App<S, P> {
         ViewPos { zoom: 1.0, cx: r.w as f32 / 2.0, cy: r.h as f32 / 2.0 }
     }
 
+    /// CV-6: the pen button is offered once there's an answer to follow up on.
+    fn can_ask(a: &Active) -> bool {
+        // This visit's first answer must be there: follow-ups build on it.
+        a.done && !a.writing && (!a.answer.trim().is_empty() || a.exchanges.len() > a.loaded)
+    }
+
+    fn show_trash(a: &Active) -> bool {
+        a.key.is_some() && a.on_disk
+    }
+
+    fn ink_rect(&self) -> Rect {
+        let (p, ia) = (self.panel.rect, self.panel.ink_area());
+        Rect { x: p.x + ia.x, y: p.y + ia.y, ..ia }
+    }
+
     /// Buttons on screen, in screen coordinates.
-    fn buttons(&self, hidden: bool) -> Vec<(Icon, Rect)> {
-        if hidden {
+    fn buttons(&self, a: &Active) -> Vec<(Icon, Rect)> {
+        if a.hidden {
             // CV-2: floating at the bottom right while the panel is hidden.
             let (w, h) = self.screen.size();
             let d = self.panel.icon_size();
             let m = 24;
             let close = Rect { x: w - m - d, y: h - m - d, w: d, h: d };
             let show = Rect { x: close.x - d - d / 2, ..close };
-            vec![(Icon::Close, close), (Icon::Show, show)]
-        } else {
-            let p = self.panel.rect;
-            self.panel.status_buttons().iter().map(|(i, r)| (*i, Rect { x: p.x + r.x, y: p.y + r.y, ..*r })).collect()
+            return vec![(Icon::Close, close), (Icon::Show, show)];
+        }
+        let p = self.panel.rect;
+        let mut out = self.panel.status_buttons(Self::can_ask(a), Self::show_trash(a));
+        if a.writing {
+            out.extend(self.panel.write_buttons());
+        }
+        out.into_iter().map(|(i, r)| (i, Rect { x: p.x + r.x, y: p.y + r.y, ..r })).collect()
+    }
+
+    fn press(&mut self, now: Instant, icon: Icon) {
+        let Some(a) = self.active.as_mut() else { return };
+        match icon {
+            Icon::Close => self.dismiss(),
+            Icon::Hide => self.set_hidden(true),
+            Icon::Show => self.set_hidden(false),
+            Icon::Pen => {
+                if Self::can_ask(a) {
+                    a.writing = true;
+                    a.auto = false;
+                    a.ink.clear();
+                    a.dirty = true;
+                    a.last_draw = None;
+                }
+            }
+            Icon::Clear | Icon::Cancel => {
+                a.ink.clear();
+                if !a.marks.is_empty() {
+                    a.marks.clear();
+                    a.view_dirty = true;
+                    a.last_view_draw = None;
+                }
+                if icon == Icon::Cancel {
+                    a.writing = false;
+                }
+                a.dirty = true;
+                a.last_draw = None;
+            }
+            Icon::Send => self.send(now),
+            Icon::Trash => {
+                if a.trash_armed.is_some_and(|t| now.duration_since(t) < TRASH_CONFIRM) {
+                    // CV-17: the earlier visits' questions go; this visit's stay on screen (and
+                    // are saved again if the conversation goes on).
+                    if let Some(key) = &a.key {
+                        self.platform.clear_conversation(key);
+                    }
+                    let n = a.loaded;
+                    a.exchanges.drain(..n);
+                    for ex in &mut a.exchanges {
+                        ex.images.clear();
+                    }
+                    a.cur_names.clear();
+                    a.loaded = 0;
+                    a.on_disk = false;
+                    a.viewing = None;
+                    a.trash_armed = None;
+                    a.notice = Some(("Saved questions deleted".into(), now + TRASH_CONFIRM));
+                    a.shown = None;
+                } else {
+                    a.trash_armed = Some(now);
+                    a.notice = Some(("Tap the bin again to delete".into(), now + TRASH_CONFIRM));
+                }
+                a.dirty = true;
+                a.last_draw = None;
+            }
         }
     }
 
-    fn on_gesture(&mut self, ev: Gesture) {
+    /// CV-11, CV-16: the conversation so far as messages, then `new` as the newest user turn.
+    fn build_request(&self, a: &Active, new: Vec<Part>) -> Request {
+        let mut messages = Vec::new();
+        let text = |t: String| vec![Part::Text(t)];
+        for ex in &a.exchanges[..a.loaded] {
+            messages.push(Message { role: Role::User, parts: text(ex.earlier_question()) });
+            messages.push(Message { role: Role::Assistant, parts: text(ex.answer.clone()) });
+        }
+        let mut page = text(self.first_prompt(a));
+        page.push(Part::Image(Image::Raw(a.raw.clone(), a.geom)));
+        let mut page = Some(page);
+        for ex in &a.exchanges[a.loaded..] {
+            if let Some(p) = page.take() {
+                messages.push(Message { role: Role::User, parts: p });
+            }
+            if let Some(q) = &ex.question {
+                messages.push(Message { role: Role::User, parts: text(q.clone()) });
+            }
+            messages.push(Message { role: Role::Assistant, parts: text(ex.answer.clone()) });
+        }
+        messages.push(Message { role: Role::User, parts: new });
+        Request { follow_up: messages.len() > 1, messages }
+    }
+
+    fn first_prompt(&self, a: &Active) -> String {
+        if a.loaded > 0 { format!("{}{RESUMED}", self.settings.user_prompt) } else { self.settings.user_prompt.clone() }
+    }
+
+    /// CV-14: save after each complete answer: everything so far plus the new images.
+    fn save(&mut self) {
+        let Some(a) = self.active.as_mut() else { return };
+        let Some(key) = a.key.clone() else { return };
+        if a.answer.trim().is_empty() || a.error.is_some() {
+            return;
+        }
+        let mut exchanges: Vec<SavedExchange> = a.exchanges.iter().map(Exchange::saved).collect();
+        exchanges.push(SavedExchange {
+            question: a.follow_up.map(|marks| question_text(&a.answer, marks)),
+            answer: a.answer.trim().to_string(),
+            time: self.platform.now_unix(),
+            model: self.settings.model.clone(),
+            images: a.cur_names.clone(),
+        });
+        let conv = Conversation { version: 1, document: key.doc.clone(), name: key.name.clone(), page: key.page + 1, exchanges };
+        let images = std::mem::take(&mut a.cur_images);
+        a.on_disk = true;
+        self.platform.save_conversation(&key, conv, images);
+    }
+
+    fn on_gesture(&mut self, now: Instant, ev: Gesture) {
         let Some(a) = self.active.as_ref() else { return };
         let hidden = a.hidden;
         let vr = self.view_rect(hidden);
-        let inside = |r: &Rect, x: f32, y: f32| {
-            // Generous hit area: buttons are small targets for a finger.
-            let pad = 20.0;
-            x >= r.x as f32 - pad && x < (r.x + r.w) as f32 + pad && y >= r.y as f32 - pad && y < (r.y + r.h) as f32 + pad
-        };
-        let in_view = |x: f32, y: f32| inside(&Rect { x: vr.x + 20, y: vr.y + 20, w: vr.w - 40, h: vr.h - 40 }, x, y);
+        let in_view = |x: f32, y: f32| contains(&Rect { x: vr.x + 20, y: vr.y + 20, w: vr.w - 40, h: vr.h - 40 }, x, y, 0.0);
         match ev {
             Gesture::Tap { x, y } => {
-                let hit = self.buttons(hidden).into_iter().find(|(_, r)| inside(r, x, y)).map(|(i, _)| i);
-                match hit {
-                    Some(Icon::Close) => self.dismiss(),
-                    Some(Icon::Hide) => self.set_hidden(true),
-                    Some(Icon::Show) => self.set_hidden(false),
-                    None => {} // CV-1: a tap elsewhere does nothing
-                }
+                // Generous hit area: buttons are small targets for a finger.
+                let hit = self.buttons(a).into_iter().find(|(_, r)| contains(r, x, y, 20.0)).map(|(i, _)| i);
+                if let Some(icon) = hit {
+                    self.press(now, icon);
+                } // CV-1: a tap elsewhere does nothing
             }
             Gesture::DoubleTap { x, y } if in_view(x, y) => {
                 let home = self.home_pos(hidden);
@@ -264,6 +563,251 @@ impl<S: Screen, P: Platform> App<S, P> {
         }
     }
 
+    /// CV-6, CV-8, CV-10: the pen. Writes in the sub-panel, highlights on the page view, presses
+    /// buttons; its presence near the screen turns touch off (palm rejection).
+    pub fn on_pen(&mut self, now: Instant, f: PenFrame) {
+        let Some(a) = self.active.as_mut() else { return };
+        if f.in_range {
+            a.last_input = now;
+        }
+        if f.in_range && !a.pen_near {
+            a.pen_near = true;
+            // Whatever touches the screen now is the hand holding the pen: cancel its gesture.
+            a.gestures = Gestures::new(&self.contacts);
+            if a.in_view {
+                a.in_view = false;
+                a.moving = false;
+                a.view_dirty = true;
+                a.last_view_draw = None;
+            }
+        } else if !f.in_range && a.pen_near {
+            a.pen_near = false;
+            a.pen_left = Some(now);
+        }
+        let p = (f.x, f.y);
+        let down = f.in_range && f.down;
+        match (a.stroke.is_some(), down) {
+            (false, true) => self.stroke_start(now, p),
+            (true, true) => self.stroke_move(now, p),
+            (true, false) => self.stroke_end(now, p),
+            (false, false) => {}
+        }
+        self.flush_ink(now, false);
+        self.redraw_view(now);
+        self.redraw_if_due(now);
+    }
+
+    fn stroke_start(&mut self, now: Instant, p: (f32, f32)) {
+        let a = self.active.as_ref().unwrap();
+        let vr = self.view_rect(a.hidden);
+        let button = self.buttons(a).into_iter().find(|(_, r)| contains(r, p.0, p.1, 10.0)).map(|(i, _)| i);
+        let target = if let Some(icon) = button {
+            Target::Button(icon)
+        } else if a.writing && !a.hidden && contains(&self.ink_rect(), p.0, p.1, 0.0) {
+            Target::Ink
+        } else if contains(&vr, p.0, p.1, 0.0) {
+            Target::Mark
+        } else {
+            Target::Nothing
+        };
+        let a = self.active.as_mut().unwrap();
+        a.stroke = Some(Stroke { target, pts: vec![p] });
+        self.draw_segment(now, p, p);
+    }
+
+    fn stroke_move(&mut self, now: Instant, p: (f32, f32)) {
+        let a = self.active.as_mut().unwrap();
+        let s = a.stroke.as_mut().unwrap();
+        let last = *s.pts.last().unwrap();
+        if (p.0 - last.0).hypot(p.1 - last.1) < 1.5 || !matches!(s.target, Target::Ink | Target::Mark) {
+            return;
+        }
+        s.pts.push(p);
+        self.draw_segment(now, last, p);
+    }
+
+    fn stroke_end(&mut self, now: Instant, p: (f32, f32)) {
+        let ir = self.ink_rect();
+        let vr = self.view_rect(self.active.as_ref().unwrap().hidden);
+        let a = self.active.as_mut().unwrap();
+        let s = a.stroke.take().unwrap();
+        match s.target {
+            Target::Button(icon) => {
+                let a = self.active.as_ref().unwrap();
+                if self.buttons(a).into_iter().any(|(i, r)| i == icon && contains(&r, p.0, p.1, 10.0)) {
+                    self.press(now, icon);
+                }
+            }
+            Target::Ink => a.ink.push(s.pts.iter().map(|&q| clamp_to(&ir, q)).collect()),
+            Target::Mark => {
+                let pos = a.pos;
+                let pts: Vec<(f32, f32)> = s.pts.iter().map(|&q| clamp_to(&vr, q)).collect();
+                let to_page = |(x, y): (f32, f32)| (pos.cx + (x - vr.w as f32 / 2.0) / pos.zoom, pos.cy + (y - vr.h as f32 / 2.0) / pos.zoom);
+                a.marks.push(pts.iter().map(|&q| to_page(q)).collect());
+                // The grey only shows properly after a clean refresh (live ink is black and white).
+                let mut bbox = None;
+                for i in 0..pts.len() {
+                    if let Some(r) = seg_rect(pts[i.saturating_sub(1)], pts[i], MARK_W, vr.w, vr.h) {
+                        bbox = Some(union(bbox, r));
+                    }
+                }
+                if let Some(r) = bbox {
+                    self.flush_ink(now, true);
+                    self.screen.refresh(r, true);
+                }
+                // CV-10a: marking something opens the question area, if it isn't open yet.
+                let a = self.active.as_mut().unwrap();
+                if Self::can_ask(a) && !a.hidden {
+                    self.press(now, Icon::Pen);
+                }
+            }
+            Target::Nothing => {}
+        }
+    }
+
+    /// Draw one segment of the current stroke, straight into what's on screen.
+    fn draw_segment(&mut self, now: Instant, p0: (f32, f32), p1: (f32, f32)) {
+        let (w, h) = self.screen.size();
+        let target = self.active.as_ref().unwrap().stroke.as_ref().unwrap().target;
+        match target {
+            Target::Ink => {
+                let ir = self.ink_rect();
+                let pr = self.panel.rect;
+                let (p0, p1) = (clamp_to(&ir, p0), clamp_to(&ir, p1));
+                let a = self.active.as_mut().unwrap();
+                let Some(shown) = a.shown.as_mut() else { return };
+                ink::draw_stroke(shown, pr.w, &[p0, p1], (pr.x as f32, pr.y as f32), INK_W, 0);
+                let Some(r) = seg_rect(p0, p1, INK_W, w, h) else { return };
+                let local = Rect { x: r.x - pr.x, y: r.y - pr.y, ..r };
+                self.screen.write_rect(r, &gray_to_rgb565(&crop_bpp(shown, pr.w, local, 1)));
+                a.ink_refresh = Some(union(a.ink_refresh, r));
+            }
+            Target::Mark => {
+                self.ensure_view_drawn(now);
+                let a = self.active.as_ref().unwrap();
+                let vr = self.view_rect(a.hidden);
+                let (p0, p1) = (clamp_to(&vr, p0), clamp_to(&vr, p1));
+                let a = self.active.as_mut().unwrap();
+                let Some(img) = a.view_img.as_mut() else { return };
+                ink::draw_stroke(img, vr.w, &[p0, p1], (0.0, 0.0), MARK_W, MARK_GREY);
+                let Some(r) = seg_rect(p0, p1, MARK_W, vr.w, vr.h) else { return };
+                self.screen.write_rect(r, &gray_to_rgb565(&crop_bpp(img, vr.w, r, 1)));
+                a.ink_refresh = Some(union(a.ink_refresh, r));
+            }
+            _ => {}
+        }
+    }
+
+    /// CV-9: refresh live ink, batched.
+    fn flush_ink(&mut self, now: Instant, force: bool) {
+        let Some(a) = self.active.as_mut() else { return };
+        let Some(r) = a.ink_refresh else { return };
+        if !force && a.last_ink_flush.is_some_and(|t| now.duration_since(t) < INK_INTERVAL) {
+            return;
+        }
+        a.ink_refresh = None;
+        a.last_ink_flush = Some(now);
+        if r.y >= self.panel.rect.y && !a.hidden {
+            a.panel_ghosts = true;
+        }
+        self.screen.refresh_fast(r);
+    }
+
+    /// The page view must be ours (not xochitl's pixels) before marks are drawn on it.
+    fn ensure_view_drawn(&mut self, now: Instant) {
+        let a = self.active.as_mut().unwrap();
+        if a.view_img.is_none() {
+            a.view_dirty = true;
+            a.moving = false;
+            a.last_view_draw = None;
+            self.redraw_view(now);
+        }
+    }
+
+    /// CV-7, CV-10a, CV-11: send the handwritten question (and the view, if marked).
+    fn send(&mut self, now: Instant) {
+        let (w, h) = self.screen.size();
+        let ir = self.ink_rect();
+        let a = self.active.as_ref().unwrap();
+        if (a.ink.is_empty() && a.marks.is_empty()) || !a.done {
+            return;
+        }
+        let vr = self.view_rect(a.hidden);
+        // The question: just the writing, with a margin, black on white.
+        let question = ink::strokes_bbox(&a.ink, INK_PAD, w, h).map(|(x, y, bw, bh)| {
+            let r = Rect { x, y, w: bw, h: bh };
+            let r = Rect { x: r.x.max(ir.x), y: r.y.max(ir.y), ..r };
+            let r = Rect { w: r.w.min(ir.x + ir.w - r.x), h: r.h.min(ir.y + ir.h - r.y), ..r };
+            let mut img = vec![255u8; r.area()];
+            for s in &a.ink {
+                ink::draw_stroke(&mut img, r.w, s, (r.x as f32, r.y as f32), INK_W, 0);
+            }
+            Image::Gray(img, r.w, r.h)
+        });
+        let view = (!a.marks.is_empty()).then(|| {
+            self.ensure_gray();
+            let a = self.active.as_ref().unwrap();
+            Image::Gray(self.view_image(a, vr), vr.w, vr.h)
+        });
+        let a = self.active.as_mut().unwrap();
+        let text = match (&view, &question) {
+            (Some(_), Some(_)) => FOLLOW_UP_BOTH,
+            (None, _) => FOLLOW_UP_INK,
+            (Some(_), None) => FOLLOW_UP_MARKS,
+        };
+        // The answer so far becomes history.
+        if !a.answer.trim().is_empty() {
+            let q = a.follow_up.map(|marks| question_text(&a.answer, marks));
+            let time = self.platform.now_unix();
+            let images = std::mem::take(&mut a.cur_names);
+            a.exchanges.push(Exchange { question: q, answer: a.answer.trim().to_string(), time, model: self.settings.model.clone(), images });
+        }
+        // CV-14: this question's images, saved with its answer.
+        let n = a.exchanges.len() + 1;
+        a.cur_images.clear();
+        a.cur_names.clear();
+        for (kind, img) in [("view", &view), ("question", &question)] {
+            if let Some(img) = img {
+                let name = format!("q{n}-{kind}.png");
+                a.cur_names.push(name.clone());
+                a.cur_images.push((name, img.clone()));
+            }
+        }
+        let mut parts = vec![Part::Text(text.into())];
+        parts.extend(view.map(Part::Image));
+        parts.extend(question.map(Part::Image));
+        let req = self.build_request(self.active.as_ref().unwrap(), parts);
+
+        let a = self.active.as_mut().unwrap();
+        let id = self.next_id;
+        self.next_id += 1;
+        a.follow_up = Some(!a.marks.is_empty());
+        a.id = id;
+        a.answer.clear();
+        a.thinking = false;
+        a.truncated = false;
+        a.error = None;
+        a.done = false;
+        a.top = 0;
+        a.auto = self.settings.read_wpm > 0.0;
+        a.next_scroll = None;
+        a.viewing = None;
+        a.writing = false;
+        a.ink.clear();
+        if !a.marks.is_empty() {
+            // Sent marks turn black: from now on they're "earlier ink".
+            let m = std::mem::take(&mut a.marks);
+            a.old_marks.extend(m);
+            a.view_dirty = true;
+            a.last_view_draw = None;
+        }
+        a.dirty = true;
+        a.last_draw = None;
+        self.platform.start_request(id, req);
+        self.redraw_view(now);
+        self.redraw_if_due(now);
+    }
+
     /// CV-2: hide the panel (page view fills the screen) or bring it back.
     fn set_hidden(&mut self, hidden: bool) {
         let (w, h) = self.screen.size();
@@ -288,51 +832,93 @@ impl<S: Screen, P: Platform> App<S, P> {
         }
     }
 
+    fn ensure_gray(&mut self) {
+        let a = self.active.as_mut().unwrap();
+        if a.page_gray.is_none() {
+            a.page_gray = Some(viewer::snapshot_gray(&a.raw, &a.geom));
+        }
+    }
+
+    /// The page view as the model sees it: the page at the current pan/zoom, earlier marks black,
+    /// new marks grey (CV-10a, CV-10b). No buttons.
+    fn view_image(&self, a: &Active, vr: Rect) -> Vec<u8> {
+        let (w, h) = self.screen.size();
+        let mut img = viewer::render(a.page_gray.as_ref().unwrap(), w, h, a.pos, vr.w, vr.h);
+        let pos = a.pos;
+        let to_view = |s: &Vec<(f32, f32)>| -> Vec<(f32, f32)> {
+            s.iter().map(|&(x, y)| ((x - pos.cx) * pos.zoom + vr.w as f32 / 2.0, (y - pos.cy) * pos.zoom + vr.h as f32 / 2.0)).collect()
+        };
+        for s in &a.old_marks {
+            ink::draw_stroke(&mut img, vr.w, &to_view(s), (0.0, 0.0), OLD_MARK_W, 0);
+        }
+        for s in &a.marks {
+            ink::draw_stroke(&mut img, vr.w, &to_view(s), (0.0, 0.0), MARK_W, MARK_GREY);
+        }
+        img
+    }
+
     /// CV-3/4: draw the page view if it changed; fast (A2) while a finger moves, throttled.
     fn redraw_view(&mut self, now: Instant) {
         let Some(a) = self.active.as_ref() else { return };
-        if !a.view_dirty {
+        // Not under a highlight being drawn: it isn't in `marks` yet and would be wiped.
+        let marking = a.stroke.as_ref().is_some_and(|s| s.target == Target::Mark) && a.view_img.is_some();
+        if !a.view_dirty || marking {
             return;
         }
         if a.moving && a.last_view_draw.is_some_and(|t| now.duration_since(t) < VIEW_INTERVAL) {
             return;
         }
-        let (w, h) = self.screen.size();
-        let hidden = a.hidden;
-        let vr = self.view_rect(hidden);
-        let buttons = if hidden { self.buttons(true) } else { Vec::new() };
-        let a = self.active.as_mut().unwrap();
-        if a.page_gray.is_none() {
-            let (raw, geom) = a.raw.take().expect("snapshot kept for the view");
-            a.page_gray = Some(viewer::snapshot_gray(&raw, &geom));
-        }
-        let mut img = viewer::render(a.page_gray.as_ref().unwrap(), w, h, a.pos, vr.w, vr.h);
+        let vr = self.view_rect(a.hidden);
+        let buttons = if a.hidden { self.buttons(a) } else { Vec::new() };
+        self.ensure_gray();
+        let a = self.active.as_ref().unwrap();
+        let mut img = self.view_image(a, vr);
         for (icon, r) in buttons {
             draw_icon(&mut img, vr.w as usize, r, icon, true);
         }
+        let a = self.active.as_mut().unwrap();
         let moving = a.moving;
         let full = !moving && a.ghosts;
         a.ghosts = moving;
         a.view_dirty = false;
         a.last_view_draw = Some(now);
         self.screen.write_rect(vr, &gray_to_rgb565(&img));
+        a.view_img = Some(img);
         if moving { self.screen.refresh_fast(vr) } else { self.screen.refresh(vr, full) }
     }
 
+    /// Lines per page for the current layout.
+    fn lpp(&self, a: &Active) -> usize {
+        if a.writing { self.panel.lines_per_page_writing() } else { self.panel.lines_per_page() }
+    }
+
     pub fn on_key(&mut self, now: Instant, code: u16, down: bool) {
-        let Some(a) = self.active.as_mut() else { return };
-        a.last_input = now;
+        let Some(a) = self.active.as_ref() else { return };
         match (code, down) {
             (KEY_RIGHT | KEY_LEFT, true) => {
-                let lpp = self.panel.lines_per_page();
-                // Snap to page boundaries (auto-scroll can leave the text between pages).
-                a.top = if code == KEY_RIGHT {
-                    (a.top / lpp + 1) * lpp
-                } else if a.top % lpp != 0 {
-                    a.top / lpp * lpp
+                let lpp = self.lpp(a);
+                let n = self.wrapped(a, a.viewing).len();
+                let top = a.top.min(n.saturating_sub(lpp));
+                // CV-12: past the first page of an answer is the previous exchange; past the
+                // end of an earlier one, the next.
+                let shown = a.viewing.unwrap_or(a.exchanges.len());
+                let (viewing, top) = if code == KEY_LEFT && top == 0 && shown > 0 {
+                    let v = shown - 1;
+                    (Some(v), self.wrapped(a, Some(v)).len().saturating_sub(1) / lpp * lpp)
+                } else if code == KEY_RIGHT && top + lpp >= n && a.viewing.is_some() {
+                    let v = shown + 1;
+                    ((v < a.exchanges.len()).then_some(v), 0)
+                } else if code == KEY_RIGHT {
+                    // Snap to page boundaries (auto-scroll can leave the text between pages).
+                    (a.viewing, (top / lpp + 1) * lpp)
+                } else if top % lpp != 0 {
+                    (a.viewing, top / lpp * lpp)
                 } else {
-                    a.top.saturating_sub(lpp)
+                    (a.viewing, top.saturating_sub(lpp))
                 };
+                let a = self.active.as_mut().unwrap();
+                a.viewing = viewing;
+                a.top = top;
                 a.auto = false;
                 a.dirty = true;
                 a.last_draw = None;
@@ -341,6 +927,9 @@ impl<S: Screen, P: Platform> App<S, P> {
             (KEY_HOME, false) => self.dismiss(),
             // CV-1: power does nothing while the panel is up (it's grabbed, so no sleep either).
             _ => {}
+        }
+        if let Some(a) = self.active.as_mut() {
+            a.last_input = now;
         }
         self.redraw_if_due(now);
     }
@@ -354,13 +943,14 @@ impl<S: Screen, P: Platform> App<S, P> {
             LlmEvent::Thinking => a.thinking = true,
             LlmEvent::Text(t) => {
                 a.answer.push_str(&t);
-                a.dirty = true;
+                a.dirty = a.dirty || a.viewing.is_none();
             }
             LlmEvent::Truncated => a.truncated = true,
             LlmEvent::Done => {
                 a.done = true;
                 a.dirty = true;
                 a.last_draw = None; // final draw right away
+                self.save();
             }
             LlmEvent::Error(e) => {
                 a.error = Some(e);
@@ -385,6 +975,13 @@ impl<S: Screen, P: Platform> App<S, P> {
                 return;
             }
         }
+        let a = self.active.as_mut().unwrap();
+        if a.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
+            a.notice = None;
+            a.trash_armed = None;
+            a.dirty = true;
+        }
+        self.flush_ink(now, false);
         self.auto_scroll(now);
         self.redraw_view(now);
         self.redraw_if_due(now);
@@ -397,7 +994,12 @@ impl<S: Screen, P: Platform> App<S, P> {
             self.platform.cancel_request(a.id);
         }
         let (w, h) = self.screen.size();
-        self.screen.write_rect(Rect { x: 0, y: 0, w, h }, &a.saved);
+        // UI-12: put back the screen as it was when the thumbs landed, row by row (no copy).
+        for y in 0..h {
+            let row = Rect { x: 0, y, w, h: 1 };
+            let s = (y * a.geom.stride) as usize;
+            self.screen.write_rect(row, &a.raw[s..s + w as usize * 2]);
+        }
         self.screen.refresh(Rect { x: 0, y: 0, w, h }, true);
         if a.touch_grabbed {
             self.platform.grab_touch(false);
@@ -418,10 +1020,12 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     fn fire(&mut self, now: Instant) {
         let (raw, geom) = self.snapshot.take().unwrap_or_else(|| self.screen.capture());
+        let raw = Arc::new(raw);
         self.platform.grab_keys_and_pen(true);
         let (w, h) = self.screen.size();
         let marks = [Rect { x: 0, y: 0, w: MARK, h: MARK }, Rect { x: w - MARK, y: h - MARK, w: MARK, h: MARK }];
-        let saved = self.screen.read_rect(Rect { x: 0, y: 0, w, h });
+        // Restoring uses the snapshot itself (taken when the thumbs landed): one full-screen
+        // copy, not two (memory, 2026-12-06: the tablet ran out with xochitl at 360 MB).
         // IN-5b: instant feedback — black squares under the thumbs.
         for r in marks {
             self.screen.write_rect(r, &gray_to_rgb565(&vec![0u8; r.area()]));
@@ -433,9 +1037,19 @@ impl<S: Screen, P: Platform> App<S, P> {
         if touch_grabbed {
             self.platform.grab_touch(true);
         }
+        // CV-15, CV-16: a page with saved questions continues that conversation.
+        let key = self.platform.current_page();
+        let conv = key.as_ref().and_then(|k| self.platform.load_conversation(k));
+        let exchanges: Vec<Exchange> = conv
+            .map(|c| c.exchanges)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| Exchange { question: e.question, answer: e.answer, time: e.time, model: e.model, images: e.images })
+            .collect();
+        let loaded = exchanges.len();
+        let page_name = format!("q{}-page.png", loaded + 1);
         self.active = Some(Active {
             id,
-            saved,
             answer: String::new(),
             thinking: false,
             truncated: false,
@@ -448,9 +1062,11 @@ impl<S: Screen, P: Platform> App<S, P> {
             last_draw: None,
             last_input: now,
             shown: None,
+            panel_ghosts: false,
             touch_grabbed,
             gestures: Gestures::new(&self.contacts),
-            raw: Some((raw.clone(), geom)),
+            raw: raw.clone(),
+            geom,
             page_gray: None,
             pos: ViewPos { zoom: 1.0, cx: w as f32 / 2.0, cy: self.panel.rect.y as f32 / 2.0 },
             hidden: false,
@@ -459,14 +1075,50 @@ impl<S: Screen, P: Platform> App<S, P> {
             view_dirty: false,
             last_view_draw: None,
             ghosts: false,
+            view_img: None,
+            exchanges,
+            follow_up: None,
+            viewing: None,
+            writing: false,
+            ink: Vec::new(),
+            marks: Vec::new(),
+            old_marks: Vec::new(),
+            stroke: None,
+            ink_refresh: None,
+            last_ink_flush: None,
+            key,
+            loaded,
+            on_disk: loaded > 0,
+            cur_images: vec![(page_name.clone(), Image::Raw(raw.clone(), geom))],
+            cur_names: vec![page_name],
+            trash_armed: None,
+            notice: None,
+            pen_near: false,
+            pen_left: None,
         });
+        if let Some(kb) = self.platform.mem_available_kb().filter(|kb| *kb < LOW_MEMORY_KB) {
+            // APP-11: say so instead of asking.
+            let a = self.active.as_mut().unwrap();
+            a.error = Some(format!("Low memory ({} MB free): restart the reader app", kb / 1024));
+            a.done = true;
+            a.cur_images.clear();
+            self.redraw_if_due(now);
+            return;
+        }
         self.redraw_if_due(now);
-        self.platform.start_request(id, Image::Raw(raw, geom));
+        let a = self.active.as_ref().unwrap();
+        let page = vec![Part::Text(self.first_prompt(a)), Part::Image(Image::Raw(raw, geom))];
+        let req = self.build_request(a, page);
+        self.platform.start_request(id, req);
     }
 
-    fn wrapped(&self, a: &Active) -> Vec<String> {
-        let mut body = text::clean_markdown(a.answer.trim_start());
-        if a.truncated {
+    /// The answer shown (the current one, or an earlier one, CV-12), wrapped.
+    fn wrapped(&self, a: &Active, viewing: Option<usize>) -> Vec<String> {
+        let mut body = match viewing.and_then(|i| a.exchanges.get(i)) {
+            Some(ex) => text::clean_markdown(&ex.answer),
+            None => text::clean_markdown(a.answer.trim_start()),
+        };
+        if a.truncated && viewing.is_none() {
             body.push('…');
         }
         text::wrap(&body, self.panel.text_width(), &|s| self.panel.measure(s))
@@ -474,39 +1126,58 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// The panel content, and the first line shown (clamped).
     fn make_view(&self, a: &Active) -> (View, usize) {
-        let lines = self.wrapped(a);
-        let lpp = self.panel.lines_per_page();
+        let lines = self.wrapped(a, a.viewing);
+        let lpp = self.lpp(a);
         let top = a.top.min(lines.len().saturating_sub(lpp));
         let pages = lines.len().div_ceil(lpp).max(1);
         let at_end = top + lpp >= lines.len();
         let page = if at_end { pages } else { ((top as f32 / lpp as f32).round() as usize + 1).min(pages) };
-        let status = if let Some(e) = &a.error {
+        let current = a.viewing.is_none();
+        let done = a.done || !current;
+        let mut status = if current && let Some(e) = &a.error {
             e.clone()
-        } else if a.answer.trim().is_empty() && !a.done {
+        } else if current && a.answer.trim().is_empty() && !a.done {
             "thinking…".to_string()
         } else if pages > 1 {
-            format!("page {page}/{pages}{}", if a.done { "" } else { "  …" })
-        } else if !a.done {
+            format!("page {page}/{pages}{}", if done { "" } else { "  …" })
+        } else if !done {
             "…".to_string()
         } else {
             String::new()
         };
+        if current && a.loaded > 0 && a.exchanges.len() == a.loaded && status == "thinking…" {
+            // CV-16: this page has history; ← shows it.
+            status = format!("{} earlier · thinking…", a.loaded);
+        }
+        if current && a.done && a.error.is_none() && a.key.is_none() {
+            // CV-15: the document couldn't be told, so this isn't kept.
+            status = if status.is_empty() { "not saved".into() } else { format!("{status} · not saved") };
+        }
+        if let Some((n, _)) = &a.notice {
+            status = n.clone();
+        }
+        // CV-12: which question this is, once there's more than one.
+        let total = a.exchanges.len() + 1;
+        if total > 1 {
+            let n = a.viewing.map_or(total, |i| i + 1);
+            status = if status.is_empty() { format!("Q{n}") } else { format!("Q{n} · {status}") };
+        }
         let mut shown = lines[top..(top + lpp).min(lines.len())].to_vec();
-        if a.error.is_some() && a.answer.trim().is_empty() {
+        if current && a.error.is_some() && a.answer.trim().is_empty() {
             shown.clear();
         }
-        (View { status, lines: shown }, top)
+        (View { status, lines: shown, pen: Self::can_ask(a), writing: a.writing, trash: Self::show_trash(a) }, top)
     }
 
     /// UI-15: scroll the answer at reading pace: once the first page is full, wait as long as it
     /// takes to read it, then move `scroll_lines` up, waiting as long as the new lines take.
     fn auto_scroll(&mut self, now: Instant) {
         let Some(a) = self.active.as_ref() else { return };
-        if !a.auto || a.next_scroll.is_some_and(|t| now < t) {
+        if !a.auto || a.viewing.is_some() || a.next_scroll.is_some_and(|t| now < t) {
             return;
         }
-        let lines = self.wrapped(a);
-        let lpp = self.panel.lines_per_page();
+        let lines = self.wrapped(a, None);
+        let lpp = self.lpp(a);
         if lines.len() <= lpp {
             return;
         }
@@ -533,7 +1204,7 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     fn redraw_if_due(&mut self, now: Instant) {
         let Some(a) = self.active.as_ref() else { return };
-        if !a.dirty || a.hidden {
+        if !a.dirty || a.hidden || a.stroke.as_ref().is_some_and(|s| s.target == Target::Ink) {
             return;
         }
         if let Some(t) = a.last_draw {
@@ -542,19 +1213,30 @@ impl<S: Screen, P: Platform> App<S, P> {
             }
         }
         let (view, top) = self.make_view(a);
-        let img = self.panel.render(&view);
+        let mut img = self.panel.render(&view);
         let r = self.panel.rect;
+        if a.writing {
+            for s in &a.ink {
+                ink::draw_stroke(&mut img, r.w, s, (r.x as f32, r.y as f32), INK_W, 0);
+            }
+        }
         let a = self.active.as_mut().unwrap();
         a.top = top;
+        // After live ink (fast frames) a full refresh, of the whole panel, clears the ghosts.
+        let full = a.panel_ghosts;
         let band = match &a.shown {
             None => Some((0, r.h as usize - 1)),
+            Some(_) if full => Some((0, r.h as usize - 1)),
             Some(prev) => changed_rows(prev, &img, r.w as usize),
         };
         if let Some((y0, y1)) = band {
             let band_rect = Rect { x: r.x, y: r.y + y0 as u32, w: r.w, h: (y1 - y0 + 1) as u32 };
             let rows = &img[y0 * r.w as usize..(y1 + 1) * r.w as usize];
             self.screen.write_rect(band_rect, &gray_to_rgb565(rows));
-            self.screen.refresh(band_rect, false);
+            self.screen.refresh(band_rect, full);
+        }
+        if full {
+            a.panel_ghosts = false;
         }
         a.shown = Some(img);
         a.dirty = false;
@@ -625,7 +1307,13 @@ pub(crate) mod fakes {
     pub struct FakePlatform {
         pub keys_grabbed: bool,
         pub touch_grabbed: bool,
-        pub started: Vec<(u64, usize)>, // id, image bytes
+        pub started: Vec<(u64, usize)>, // id, first image's bytes
+        pub requests: Vec<(u64, Request)>,
+        /// The "open page", and the fake disk.
+        pub page: Option<PageKey>,
+        pub disk: std::collections::HashMap<String, (Conversation, Vec<String>)>,
+        pub cleared: usize,
+        pub mem_kb: Option<u64>,
         pub cancelled: Vec<u64>,
         pub grab_log: Vec<&'static str>,
     }
@@ -639,15 +1327,40 @@ pub(crate) mod fakes {
             self.touch_grabbed = on;
             self.grab_log.push(if on { "touch+" } else { "touch-" });
         }
-        fn start_request(&mut self, id: u64, image: Image) {
-            let n = match image {
-                Image::Png(p) => p.len(),
-                Image::Raw(r, _) => r.len(),
+        fn start_request(&mut self, id: u64, req: Request) {
+            let n = match req.images().next() {
+                Some(Image::Png(p)) => p.len(),
+                Some(Image::Raw(r, _)) => r.len(),
+                Some(Image::Gray(g, _, _)) => g.len(),
+                None => 0,
             };
             self.started.push((id, n));
+            self.requests.push((id, req));
         }
         fn cancel_request(&mut self, id: u64) {
             self.cancelled.push(id);
+        }
+        fn current_page(&mut self) -> Option<PageKey> {
+            self.page.clone()
+        }
+        fn load_conversation(&mut self, key: &PageKey) -> Option<Conversation> {
+            self.disk.get(&format!("{}/{}", key.doc, key.page)).map(|d| d.0.clone())
+        }
+        fn save_conversation(&mut self, key: &PageKey, conv: Conversation, images: Vec<(String, Image)>) {
+            let k = format!("{}/{}", key.doc, key.page);
+            let mut files = self.disk.remove(&k).map(|d| d.1).unwrap_or_default();
+            files.extend(images.into_iter().map(|(n, _)| n));
+            self.disk.insert(k, (conv, files));
+        }
+        fn clear_conversation(&mut self, key: &PageKey) {
+            self.disk.remove(&format!("{}/{}", key.doc, key.page));
+            self.cleared += 1;
+        }
+        fn now_unix(&self) -> u64 {
+            1_800_000_000
+        }
+        fn mem_available_kb(&self) -> Option<u64> {
+            self.mem_kb
         }
     }
 }
@@ -656,6 +1369,7 @@ pub(crate) mod fakes {
 mod tests {
     use super::fakes::*;
     use super::*;
+    use crate::llm::{Message, Part, Role};
     use crate::touch::Contact;
 
     const W: u32 = 1404;
@@ -670,12 +1384,19 @@ mod tests {
             panel_timeout: Duration::from_secs(600),
             read_wpm: 220.0,
             scroll_lines: 3,
+            user_prompt: "Help me.".into(),
+            model: "test-model".into(),
         };
-        App::new(FakeScreen::new(W, H), FakePlatform::default(), panel, settings)
+        let platform = FakePlatform { page: Some(page_key(26)), ..FakePlatform::default() };
+        App::new(FakeScreen::new(W, H), platform, panel, settings)
+    }
+
+    fn page_key(page: u32) -> PageKey {
+        PageKey { doc: "a5c8c70d-06e0-4538-832e-c47579f8efd8".into(), page, name: "Book".into() }
     }
 
     fn thumbs() -> Vec<Contact> {
-        vec![Contact { id: 1, x: 200.0, y: 150.0 }, Contact { id: 2, x: 1250.0, y: 1780.0 }]
+        vec![Contact { id: 1, x: 200.0, y: 150.0, major: 8 }, Contact { id: 2, x: 1250.0, y: 1780.0, major: 8 }]
     }
 
     fn at(t0: Instant, ms: u64) -> Instant {
@@ -684,20 +1405,19 @@ mod tests {
 
     /// Centre of a button, in screen coordinates.
     fn button(a: &App<FakeScreen, FakePlatform>, icon: Icon) -> (f32, f32) {
-        let hidden = a.active.as_ref().unwrap().hidden;
-        let r = a.buttons(hidden).into_iter().find(|(i, _)| *i == icon).unwrap().1;
+        let r = a.buttons(a.active.as_ref().unwrap()).into_iter().find(|(i, _)| *i == icon).unwrap().1;
         ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32)
     }
 
     fn tap(a: &mut App<FakeScreen, FakePlatform>, t: Instant, (x, y): (f32, f32)) {
-        a.on_touch(t, vec![Contact { id: 50, x, y }]);
+        a.on_touch(t, vec![Contact { id: 50, x, y, major: 8 }]);
         a.on_touch(t + Duration::from_millis(60), vec![]);
     }
 
     fn drag(a: &mut App<FakeScreen, FakePlatform>, t: Instant, from: (f32, f32), to: (f32, f32), steps: u64) {
         for i in 0..=steps {
             let f = i as f32 / steps as f32;
-            let p = Contact { id: 60, x: from.0 + (to.0 - from.0) * f, y: from.1 + (to.1 - from.1) * f };
+            let p = Contact { id: 60, x: from.0 + (to.0 - from.0) * f, y: from.1 + (to.1 - from.1) * f, major: 8 };
             a.on_touch(t + Duration::from_millis(i * 100), vec![p]);
         }
         a.on_touch(t + Duration::from_millis(steps * 100 + 50), vec![]);
@@ -818,7 +1538,7 @@ mod tests {
         // ...then by `scroll_lines` lines.
         a.on_tick(t + Duration::from_secs_f32(1.2 + read_s + 0.2));
         let v = a.view().unwrap();
-        let wrapped = a.wrapped(a.active.as_ref().unwrap());
+        let wrapped = a.wrapped(a.active.as_ref().unwrap(), None);
         assert_eq!(v.lines[0], wrapped[3], "moved 3 lines");
         assert_eq!(v.lines.len(), lpp);
         // Keeps going at reading pace.
@@ -947,7 +1667,7 @@ mod tests {
         // Pinch out: zoom grows, and stays within limits.
         for i in 0..5u64 {
             let s = 50.0 + i as f32 * 100.0;
-            a.on_touch(at(t0, 7000 + i * 100), vec![Contact { id: 70, x: 700.0 - s, y: 400.0 }, Contact { id: 71, x: 700.0 + s, y: 400.0 }]);
+            a.on_touch(at(t0, 7000 + i * 100), vec![Contact { id: 70, x: 700.0 - s, y: 400.0, major: 8 }, Contact { id: 71, x: 700.0 + s, y: 400.0, major: 8 }]);
         }
         a.on_touch(at(t0, 7600), vec![]);
         let z = a.active.as_ref().unwrap().pos.zoom;
@@ -1008,5 +1728,442 @@ mod tests {
         assert!(a.platform.started.is_empty());
         assert!(a.platform.grab_log.is_empty());
         assert_eq!(a.screen.px, before);
+    }
+
+    // --- conversation (CV-6..12)
+
+    fn pen(a: &mut App<FakeScreen, FakePlatform>, t: Instant, (x, y): (f32, f32), down: bool, in_range: bool) {
+        a.on_pen(t, PenFrame { in_range, down, x, y });
+    }
+
+    /// Write a stroke from `from` to `to` with the pen; returns the time after it's lifted.
+    fn write(a: &mut App<FakeScreen, FakePlatform>, t: Instant, from: (f32, f32), to: (f32, f32)) -> Instant {
+        pen(a, t, from, false, true);
+        for i in 0..=20 {
+            let f = i as f32 / 20.0;
+            pen(a, t + Duration::from_millis(10 + i * 5), (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f), true, true);
+        }
+        pen(a, t + Duration::from_millis(120), to, false, true);
+        t + Duration::from_millis(130)
+    }
+
+    fn pen_tap(a: &mut App<FakeScreen, FakePlatform>, t: Instant, p: (f32, f32)) -> Instant {
+        pen(a, t, p, false, true);
+        pen(a, t + Duration::from_millis(20), p, true, true);
+        pen(a, t + Duration::from_millis(80), p, false, true);
+        t + Duration::from_millis(100)
+    }
+
+    fn pen_away(a: &mut App<FakeScreen, FakePlatform>, t: Instant) -> Instant {
+        pen(a, t, (0.0, 0.0), false, false);
+        t + Duration::from_millis(1100)
+    }
+
+    fn dark(a: &App<FakeScreen, FakePlatform>, x: u32, y: u32) -> bool {
+        let i = ((y * W + x) * 2) as usize;
+        u16::from_le_bytes([a.screen.px[i], a.screen.px[i + 1]]) == 0
+    }
+
+    fn answer(a: &mut App<FakeScreen, FakePlatform>, t: Instant, text: &str) {
+        let id = a.active.as_ref().unwrap().id;
+        a.on_llm(t, id, LlmEvent::Text(text.into()));
+        a.on_llm(t, id, LlmEvent::Done);
+    }
+
+    fn texts(m: &Message) -> Vec<String> {
+        m.parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.clone()) } else { None }).collect()
+    }
+
+    fn grays(m: &Message) -> Vec<(Vec<u8>, u32, u32)> {
+        m.parts.iter().filter_map(|p| if let Part::Image(Image::Gray(g, w, h)) = p { Some((g.clone(), *w, *h)) } else { None }).collect()
+    }
+
+    #[test]
+    fn cv6_cv7_write_and_send_a_follow_up() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        assert!(!a.view().unwrap().pen, "no pen button while the answer streams");
+        answer(&mut a, t, "Marked: \"Peterson's\". Asked: who is Peterson?\nGary L. Peterson, 1981.");
+        assert!(a.view().unwrap().pen);
+        let t = at(t0, 6000);
+        let b = button(&a, Icon::Pen);
+        tap(&mut a, t, b);
+        assert!(a.view().unwrap().writing);
+        let ir = a.ink_rect();
+        // Write a stroke across the ink area: drawn live, with fast refreshes, under the pen.
+        let fast0 = a.screen.fast.len();
+        let y = (ir.y + ir.h / 2) as f32;
+        let t = write(&mut a, at(t0, 7000), (300.0, y), (700.0, y));
+        assert!(dark(&a, 500, y as u32), "ink drawn under the pen");
+        assert!(a.screen.fast.len() > fast0, "live ink uses the fast refresh");
+        assert!(a.screen.fast.len() - fast0 < 10, "batched: {}", a.screen.fast.len() - fast0);
+        // Touch is ignored while the pen is near (CV-8): the Send tap is done with the pen.
+        let send = button(&a, Icon::Send);
+        let t = pen_tap(&mut a, t, send);
+        let (id, req) = a.platform.requests.last().unwrap();
+        assert_eq!(*id, 2);
+        assert!(req.follow_up);
+        let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [Role::User, Role::Assistant, Role::User]);
+        assert!(matches!(req.messages[0].parts[1], Part::Image(Image::Raw(..))), "the page again");
+        assert!(texts(&req.messages[1])[0].starts_with("Marked:"));
+        assert_eq!(texts(&req.messages[2]), [FOLLOW_UP_INK]);
+        let q = grays(&req.messages[2]);
+        assert_eq!(q.len(), 1);
+        let (img, w, h) = &q[0];
+        // Cropped to the writing plus a margin, black on white.
+        assert!((440..=460).contains(w) && *h < 80, "{w}x{h}");
+        assert_eq!(img.iter().filter(|v| **v == 0).count() > 400 * 3, true);
+        let v = a.view().unwrap();
+        assert!(!v.writing && !v.pen);
+        assert_eq!(v.status, "Q2 · thinking…");
+        // The second answer; then a third question carries the second one as text.
+        answer(&mut a, t, "Q: why is it called that?\nBecause.");
+        assert_eq!(a.view().unwrap().status, "Q2");
+
+        let t = pen_away(&mut a, t);
+        let b = button(&a, Icon::Pen);
+        tap(&mut a, t, b);
+        let t = write(&mut a, t + Duration::from_millis(200), (300.0, y), (600.0, y + 20.0));
+        let b = button(&a, Icon::Send);
+        pen_tap(&mut a, t, b);
+        let (_, req) = a.platform.requests.last().unwrap();
+        let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [Role::User, Role::Assistant, Role::User, Role::Assistant, Role::User]);
+        assert_eq!(texts(&req.messages[2]), ["[My handwritten follow-up question. You read it as: why is it called that?]"]);
+        assert_eq!(texts(&req.messages[3]), ["Q: why is it called that?\nBecause."]);
+        assert_eq!(req.images().count(), 2, "page + newest question only (CV-11a)");
+    }
+
+    #[test]
+    fn cv10a_highlight_is_sent_grey_and_then_turns_black() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        answer(&mut a, t, "An answer.");
+        // Circle-ish stroke on the page view: drawn live, then a clean full refresh of it.
+        let t = write(&mut a, at(t0, 6000), (200.0, 400.0), (500.0, 400.0));
+        assert!(a.screen.refreshes.iter().any(|(r, full)| *full && r.y < 400 && r.y + r.h > 400 && r.w < 400));
+        assert!(a.view().unwrap().writing, "marking opens the question area");
+        let ir = a.ink_rect();
+        let t = write(&mut a, t, (300.0, (ir.y + 60) as f32), (500.0, (ir.y + 60) as f32));
+        let b = button(&a, Icon::Send);
+        pen_tap(&mut a, t, b);
+        let (_, req) = a.platform.requests.last().unwrap();
+        let last = req.messages.last().unwrap();
+        assert_eq!(texts(last), [FOLLOW_UP_BOTH]);
+        let imgs = grays(last);
+        assert_eq!(imgs.len(), 2, "view, then the question");
+        let (view, w, h) = &imgs[0];
+        assert_eq!((*w, *h), (W, H / 2), "the page view only");
+        assert_eq!(view[400 * W as usize + 350], MARK_GREY);
+        assert_eq!(view[200 * W as usize + 350], a.active.as_ref().unwrap().page_gray.as_ref().unwrap()[200 * W as usize + 350], "page pixels elsewhere");
+        // After sending, the mark is earlier ink: black in the view.
+        assert!(dark(&a, 350, 400));
+    }
+
+    #[test]
+    fn cv10a_marks_follow_pan_and_zoom() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        answer(&mut a, t, "An answer.");
+        let t = write(&mut a, at(t0, 6000), (200.0, 400.0), (500.0, 400.0));
+        let t = pen_away(&mut a, t);
+        // Drag the view up by 100 px: the mark moves with the page.
+        drag(&mut a, t, (700.0, 600.0), (700.0, 500.0), 5);
+        let shift = (a.active.as_ref().unwrap().pos.cy - 468.0).round() as usize;
+        assert!(shift > 50, "panned: {shift}");
+        let v = a.view_image(a.active.as_ref().unwrap(), a.view_rect(false));
+        assert_eq!(v[(400 - shift) * W as usize + 350], MARK_GREY);
+        assert_ne!(v[400 * W as usize + 350], MARK_GREY);
+    }
+
+    #[test]
+    fn cv8_touch_ignored_while_pen_near_and_palms_always() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        answer(&mut a, t, "An answer.");
+        let pos0 = a.active.as_ref().unwrap().pos;
+        // Pen hovering: a drag (the palm) does nothing.
+        pen(&mut a, at(t0, 6000), (700.0, 1500.0), false, true);
+        drag(&mut a, at(t0, 6100), (700.0, 700.0), (700.0, 300.0), 5);
+        assert_eq!(a.active.as_ref().unwrap().pos, pos0);
+        // Just after the pen leaves: still ignored.
+        pen(&mut a, at(t0, 7000), (700.0, 1500.0), false, false);
+        drag(&mut a, at(t0, 7100), (700.0, 700.0), (700.0, 300.0), 5);
+        assert_eq!(a.active.as_ref().unwrap().pos, pos0);
+        // A big contact is a palm even without the pen.
+        let t = at(t0, 9000);
+        for i in 0..=5u64 {
+            let c = Contact { id: 80, x: 700.0, y: 700.0 - i as f32 * 80.0, major: 30 };
+            a.on_touch(t + Duration::from_millis(i * 100), vec![c]);
+        }
+        a.on_touch(t + Duration::from_millis(600), vec![]);
+        assert_eq!(a.active.as_ref().unwrap().pos, pos0);
+        // A finger, well after the pen left: pans.
+        drag(&mut a, at(t0, 10000), (700.0, 700.0), (700.0, 300.0), 5);
+        assert_ne!(a.active.as_ref().unwrap().pos, pos0);
+    }
+
+    #[test]
+    fn cv8_pen_arriving_cancels_a_palm_drag() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        answer(&mut a, t, "An answer.");
+        let pos0 = a.active.as_ref().unwrap().pos;
+        // The palm lands and slides a little before the pen comes in range...
+        let c = |y: f32| vec![Contact { id: 90, x: 700.0, y, major: 10 }];
+        a.on_touch(at(t0, 6000), c(700.0));
+        a.on_touch(at(t0, 6100), c(660.0));
+        pen(&mut a, at(t0, 6200), (700.0, 1500.0), false, true);
+        a.on_touch(at(t0, 6300), c(500.0));
+        a.on_touch(at(t0, 6400), c(300.0));
+        pen(&mut a, at(t0, 6500), (700.0, 1500.0), false, false);
+        a.on_touch(at(t0, 7800), c(250.0));
+        a.on_touch(at(t0, 7900), vec![]);
+        let p = a.active.as_ref().unwrap().pos;
+        assert!((p.cy - pos0.cy).abs() <= 40.0, "at most the slide before the pen: {p:?}");
+    }
+
+    #[test]
+    fn cv12_left_pages_back_to_the_previous_exchange() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        let long = "first answer words ".repeat(200);
+        answer(&mut a, t, &long);
+        let t = at(t0, 6000);
+        let b = button(&a, Icon::Pen);
+        tap(&mut a, t, b);
+        let ir = a.ink_rect();
+        let y = (ir.y + 60) as f32;
+        let t = write(&mut a, at(t0, 7000), (300.0, y), (600.0, y));
+        let b = button(&a, Icon::Send);
+        let t = pen_tap(&mut a, t, b);
+        answer(&mut a, t, "Q: more?\nShort second answer.");
+        assert_eq!(a.view().unwrap().status, "Q2");
+        a.on_key(at(t0, 9000), KEY_LEFT, true);
+        let v = a.view().unwrap();
+        assert!(v.status.starts_with("Q1 · page ") && v.status.ends_with(&format!("/{}", v.status.split('/').nth(1).unwrap())), "{}", v.status);
+        let pages: usize = v.status.rsplit('/').next().unwrap().parse().unwrap();
+        assert_eq!(v.status, format!("Q1 · page {pages}/{pages}"), "lands on its last page");
+        assert!(v.lines[0].contains("first answer"));
+        // Right at the end of an earlier exchange goes forward to the next one.
+        a.on_key(at(t0, 9500), KEY_RIGHT, true);
+        assert_eq!(a.view().unwrap().status, "Q2");
+        assert_eq!(a.view().unwrap().lines, ["Q: more?", "Short second answer."]);
+    }
+
+    #[test]
+    fn cv6_cancel_and_clear() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        answer(&mut a, t, "An answer.");
+        let t = write(&mut a, at(t0, 6000), (200.0, 400.0), (500.0, 400.0));
+        let ir = a.ink_rect();
+        let y = (ir.y + 60) as f32;
+        let t = write(&mut a, t, (300.0, y), (600.0, y));
+        let b = button(&a, Icon::Clear);
+        let t = pen_tap(&mut a, t, b);
+        let act = a.active.as_ref().unwrap();
+        assert!(act.ink.is_empty() && act.marks.is_empty() && act.writing);
+        assert!(!dark(&a, 450, y as u32), "ink wiped");
+        let t = write(&mut a, t, (300.0, y), (600.0, y));
+        let n = a.platform.requests.len();
+        let b = button(&a, Icon::Cancel);
+        let t = pen_tap(&mut a, t, b);
+        assert!(!a.view().unwrap().writing);
+        assert_eq!(a.platform.requests.len(), n, "nothing sent");
+        // Closing the writing area after live ink: one full refresh of the panel (ghosts).
+        assert!(a.screen.refreshes.iter().rev().take(3).any(|(r, full)| *full && *r == a.panel.rect));
+        // The pen presses Close too.
+        let b = button(&a, Icon::Close);
+        pen_tap(&mut a, t, b);
+        assert!(!a.is_active());
+    }
+
+    // --- saved conversations (CV-14..17)
+
+    fn close(a: &mut App<FakeScreen, FakePlatform>, t: Instant) -> Instant {
+        let t = pen_away(a, t);
+        let b = button(a, Icon::Close);
+        tap(a, t, b);
+        assert!(!a.is_active());
+        t + Duration::from_millis(500)
+    }
+
+    /// Trigger, answer, one handwritten follow-up and its answer, close. Returns the time after.
+    fn two_questions(a: &mut App<FakeScreen, FakePlatform>, t0: Instant) -> Instant {
+        let t = trigger(a, t0);
+        answer(a, t, "Marked: \"Peterson's\". Asked: who?\nGary L. Peterson.");
+        let b = button(a, Icon::Pen);
+        tap(a, at(t0, 6000), b);
+        let ir = a.ink_rect();
+        let y = (ir.y + 60) as f32;
+        let t = write(a, at(t0, 7000), (300.0, y), (600.0, y));
+        let b = button(a, Icon::Send);
+        let t = pen_tap(a, t, b);
+        answer(a, t, "Q: when?\nIn 1981.");
+        close(a, t)
+    }
+
+    fn saved(a: &App<FakeScreen, FakePlatform>, page: u32) -> Option<&(Conversation, Vec<String>)> {
+        a.platform.disk.get(&format!("a5c8c70d-06e0-4538-832e-c47579f8efd8/{page}"))
+    }
+
+    #[test]
+    fn cv14_saved_after_each_answer() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        assert!(saved(&a, 26).is_none(), "nothing saved before an answer");
+        answer(&mut a, t, "Marked: \"Peterson's\". Asked: who?\nGary L. Peterson.");
+        let (c, files) = saved(&a, 26).unwrap();
+        assert_eq!((c.page, c.document.as_str(), c.name.as_str()), (27, "a5c8c70d-06e0-4538-832e-c47579f8efd8", "Book"));
+        assert_eq!(c.exchanges.len(), 1);
+        assert_eq!(c.exchanges[0].question, None);
+        assert_eq!(c.exchanges[0].model, "test-model");
+        assert_eq!(c.exchanges[0].images, ["q1-page.png"]);
+        assert_eq!(files, &["q1-page.png"]);
+        a.dismiss();
+        let mut a2 = app();
+        let t = two_questions(&mut a2, t0);
+        let (c, files) = saved(&a2, 26).unwrap();
+        assert_eq!(c.exchanges.len(), 2);
+        assert_eq!(c.exchanges[1].question.as_deref(), Some("[My handwritten follow-up question. You read it as: when?]"));
+        assert_eq!(c.exchanges[1].images, ["q2-question.png"]);
+        assert_eq!(files, &["q1-page.png", "q2-question.png"], "each image written once");
+        let _ = t;
+    }
+
+    #[test]
+    fn cv16_trigger_again_continues_the_conversation() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = two_questions(&mut a, t0);
+        let t = trigger(&mut a, t + Duration::from_secs(5));
+        let (_, req) = a.platform.requests.last().unwrap();
+        let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [Role::User, Role::Assistant, Role::User, Role::Assistant, Role::User]);
+        assert!(req.follow_up);
+        assert!(texts(&req.messages[0])[0].contains("You read my marks as: Marked: \"Peterson's\""), "{:?}", texts(&req.messages[0]));
+        assert_eq!(texts(&req.messages[2]), ["[My handwritten follow-up question. You read it as: when?]"]);
+        assert_eq!(req.images().count(), 1, "only today's page; earlier images aren't re-sent");
+        assert_eq!(texts(&req.messages[4]), [format!("Help me.{RESUMED}")]);
+        assert_eq!(a.view().unwrap().status, "Q3 · 2 earlier · thinking…");
+        assert!(a.view().unwrap().trash);
+        // Left goes back to the earlier answers.
+        a.on_key(t + Duration::from_millis(100), KEY_LEFT, true);
+        assert_eq!(a.view().unwrap().status, "Q2");
+        assert_eq!(a.view().unwrap().lines, ["Q: when?", "In 1981."]);
+        a.on_key(t + Duration::from_millis(200), KEY_RIGHT, true);
+        answer(&mut a, t + Duration::from_millis(300), "Marked: \"AFTER_YOU\".\nWhose turn it is.");
+        let (c, _) = saved(&a, 26).unwrap();
+        assert_eq!(c.exchanges.len(), 3);
+        assert_eq!(c.exchanges[2].images, ["q3-page.png"]);
+        // A follow-up now carries the earlier visit as text and today's page as the image.
+        let b = button(&a, Icon::Pen);
+        tap(&mut a, t + Duration::from_secs(1), b);
+        let ir = a.ink_rect();
+        let y = (ir.y + 60) as f32;
+        let t = write(&mut a, t + Duration::from_secs(2), (300.0, y), (600.0, y));
+        let b = button(&a, Icon::Send);
+        pen_tap(&mut a, t, b);
+        let (_, req) = a.platform.requests.last().unwrap();
+        let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, [Role::User, Role::Assistant, Role::User, Role::Assistant, Role::User, Role::Assistant, Role::User]);
+        assert_eq!(req.images().count(), 2, "today's page and the question");
+        // Another page of the book starts fresh.
+        a.dismiss();
+        a.platform.page = Some(page_key(27));
+        trigger(&mut a, t + Duration::from_secs(10));
+        assert_eq!(a.platform.requests.last().unwrap().1.messages.len(), 1);
+        assert!(!a.view().unwrap().trash);
+    }
+
+    #[test]
+    fn cv17_bin_needs_a_second_tap_and_keeps_this_visit() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = two_questions(&mut a, t0);
+        let t = trigger(&mut a, t + Duration::from_secs(5));
+        answer(&mut a, t, "Third answer.");
+        // One tap only arms it; it disarms after 3 s.
+        let bin = button(&a, Icon::Trash);
+        tap(&mut a, t + Duration::from_millis(500), bin);
+        assert_eq!(a.view().unwrap().status, "Q3 · Tap the bin again to delete");
+        a.on_tick(t + Duration::from_millis(4000));
+        assert_eq!(a.platform.cleared, 0);
+        assert_eq!(a.view().unwrap().status, "Q3");
+        tap(&mut a, t + Duration::from_millis(5000), bin);
+        tap(&mut a, t + Duration::from_millis(6000), bin);
+        assert_eq!(a.platform.cleared, 1);
+        assert!(saved(&a, 26).is_none());
+        let v = a.view().unwrap();
+        assert_eq!(v.status, "Saved questions deleted", "this visit is now the only question");
+        assert!(!v.trash);
+        assert_eq!(v.lines, ["Third answer."]);
+        a.on_key(t + Duration::from_millis(6500), KEY_LEFT, true);
+        assert_eq!(a.view().unwrap().lines, ["Third answer."], "nothing earlier any more");
+        // Asking on: saved again, from this visit only.
+        let b = button(&a, Icon::Pen);
+        tap(&mut a, t + Duration::from_secs(10), b);
+        let ir = a.ink_rect();
+        let y = (ir.y + 60) as f32;
+        let t2 = write(&mut a, t + Duration::from_secs(11), (300.0, y), (600.0, y));
+        let b = button(&a, Icon::Send);
+        let t2 = pen_tap(&mut a, t2, b);
+        answer(&mut a, t2, "Q: more?\nYes.");
+        let (c, _) = saved(&a, 26).unwrap();
+        assert_eq!(c.exchanges.len(), 2);
+        assert_eq!(c.exchanges[0].answer, "Third answer.");
+    }
+
+    #[test]
+    fn cv15_unknown_page_is_not_saved() {
+        let mut a = app();
+        a.platform.page = None;
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        answer(&mut a, t, "An answer.");
+        assert!(a.platform.disk.is_empty());
+        let v = a.view().unwrap();
+        assert_eq!(v.status, "not saved");
+        assert!(!v.trash);
+    }
+
+    #[test]
+    fn cv14_errors_are_not_saved() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        a.on_llm(t, 1, LlmEvent::Text("partial".into()));
+        a.on_llm(t, 1, LlmEvent::Error("Stalled".into()));
+        assert!(a.platform.disk.is_empty(), "a broken answer isn't kept");
+    }
+
+    #[test]
+    fn app11_low_memory_says_so_instead_of_asking() {
+        let mut a = app();
+        a.platform.mem_kb = Some(30_000);
+        let before = a.screen.px.clone();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        assert!(a.platform.requests.is_empty(), "nothing sent");
+        let v = a.view().unwrap();
+        assert_eq!(v.status, "Low memory (29 MB free): restart the reader app");
+        assert!(!v.pen);
+        let b = button(&a, Icon::Close);
+        tap(&mut a, t, b);
+        assert!(a.screen.px == before, "restored");
+        // Enough memory: asks as usual.
+        a.platform.mem_kb = Some(300_000);
+        trigger(&mut a, t + Duration::from_secs(5));
+        assert_eq!(a.platform.requests.len(), 1);
     }
 }

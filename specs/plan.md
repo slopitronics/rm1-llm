@@ -55,11 +55,19 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 
 ## Phase 6: conversation mode (design agreed 2026-12-06)
 
-See `conversation.md`: C0 (spikes) **done** → C1 (page viewer, close only via X/home) **done 2026-12-06**: unit tests incl. replayed real touch recordings, device e2e 28/28 → C2 (multi-turn + handwriting sub-panel + highlights) → C3 (saved conversations per document/page). vLLM image limit raised to 8 in `tools/spark/run-vllm-omni.sh` (user restarts the Spark).
+See `conversation.md`: C0 (spikes) **done** → C1 (page viewer, close only via X/home) **done 2026-12-06**: unit tests incl. replayed real touch recordings, device e2e 28/28 → C2 (multi-turn + handwriting sub-panel + highlights) **built 2026-12-06**: unit, mock and device touch tests pass, deployed; waiting for the user's trial with the real pen → C3 (saved conversations per document/page) **built 2026-12-06**, e2e 29/29, deployed; waiting for the user's trial. vLLM image limit raised to 8 in `tools/spark/run-vllm-omni.sh` (user restarts the Spark).
 
 ## Later (milestone 6)
 
-PDF/EPUB page text alongside the image; handwritten follow-ups; "explain like I'm…" levels; per-book glossary notebook. Spec these when we get there.
+PDF/EPUB page text alongside the image; "explain like I'm…" levels; per-book glossary notebook. Spec these when we get there.
+
+Ideas raised 2026-12-06, not decided:
+- **Drawings in answers:** the model writes a small SVG (or a plot spec such as `PLOT y = sin(x), x = 0..2π`) and the app renders it in the panel (`resvg`, ~1–2 MB). Models only write text, so a base64 image from the model isn't possible. First step: ask Super VL for SVG on fixture pages and judge the drawings before building anything.
+- **Looking things up:** decided in principle (user, 2026-12-06): secondary data services run in the homelab, not on the Spark (inference only) and not on the tablet (stays thin). Phases:
+  - **C4: local Wikipedia.** `kiwix-serve` with a Kiwix `.zim` (~100 GB with images) on the homelab (3.7 TB ZFS attached to the dev machine). Nothing leaves the network.
+  - **C4 status 2026-12-06:** `tools/kiwix/` (setup script, service, guide); `wikipedia_en_all_maxi_2026-08` (119 GB) downloading to `/mnt/model-cache/wikipedia-kiwix/`; kiwix-serve 3.8.2 installed and tried on a sample. The model will look things up "whenever it thinks it helps" (user) via tool calls: a `search` tool (Kiwix full-text search) and an `open` tool (article text).
+  - **C5: general web, as a utility for the reader** (user, 2026-12-06): not connected to the model's tool calls, for now. A sandboxed browser service (headless Chromium in a gVisor container, no access to the LAN) plus search (e.g. self-hosted SearXNG), sending pages to the tablet as greyscale images to read in the page view. Search terms leave the network only when the reader uses it.
+  - Design to settle before C4: who runs the tool loop (proposed: the tablet, over plain HTTP on the LAN, keeping the direct connection to vLLM), how the reader asks for a lookup, and a spike that Super VL's tool calls work with images and streaming.
 
 ## Size budget
 

@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::http::{self, Cancel, HttpError, Url};
 use crate::sse::{SseParser, StreamEvent};
 use base64::Engine;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,27 +19,116 @@ pub enum LlmEvent {
     Error(String),
 }
 
-/// The page to send: already a PNG, or a raw framebuffer copy encoded on the worker thread
-/// (keeps the UI thread free; encoding takes a moment on the tablet).
+/// An image to send: already a PNG, a raw framebuffer copy, or 8-bit grey (0 = black). Raw and grey
+/// are encoded on the worker thread (keeps the UI thread free; encoding takes a moment on the
+/// tablet). Raw is shared: every request in a conversation sends the same page (CV-11a).
+#[derive(Clone)]
 pub enum Image {
     Png(Vec<u8>),
-    Raw(Vec<u8>, Geometry),
+    Raw(Arc<Vec<u8>>, Geometry),
+    Gray(Vec<u8>, u32, u32),
 }
 
-/// LLM-1/1a: the JSON request body.
-pub fn build_body(cfg: &Config, png: &[u8]) -> Vec<u8> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(png);
-    let mut body = serde_json::json!({
-        "model": cfg.model,
-        "stream": true,
-        "messages": [
-            {"role": "system", "content": cfg.system_prompt},
-            {"role": "user", "content": [
-                {"type": "text", "text": cfg.user_prompt},
-                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}
-            ]}
-        ]
-    });
+impl Image {
+    pub fn png(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Image::Png(p) => Ok(p.clone()),
+            Image::Raw(raw, g) => capture::raw_to_png(raw, g),
+            Image::Gray(px, w, h) => {
+                let g4: Vec<u8> = px.iter().map(|v| v >> 4).collect();
+                capture::encode_png4(&g4, *w, *h)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Clone)]
+pub enum Part {
+    Text(String),
+    Image(Image),
+}
+
+#[derive(Clone)]
+pub struct Message {
+    pub role: Role,
+    pub parts: Vec<Part>,
+}
+
+/// CV-11: one request of a conversation. `follow_up` adds the follow-up system prompt.
+#[derive(Clone)]
+pub struct Request {
+    pub messages: Vec<Message>,
+    pub follow_up: bool,
+}
+
+impl Request {
+    /// The first question: the configured user prompt and the page.
+    pub fn first(user_prompt: &str, page: Image) -> Request {
+        Request {
+            messages: vec![Message { role: Role::User, parts: vec![Part::Text(user_prompt.into()), Part::Image(page)] }],
+            follow_up: false,
+        }
+    }
+
+    pub fn images(&self) -> impl Iterator<Item = &Image> {
+        self.messages.iter().flat_map(|m| m.parts.iter()).filter_map(|p| match p {
+            Part::Image(i) => Some(i),
+            Part::Text(_) => None,
+        })
+    }
+
+    /// Every image as a PNG (for sending, and so the caller can keep copies, CAP-8).
+    pub fn encoded(mut self) -> Result<Request, String> {
+        for m in &mut self.messages {
+            for p in &mut m.parts {
+                if let Part::Image(i) = p {
+                    if !matches!(i, Image::Png(_)) {
+                        *i = Image::Png(i.png()?);
+                    }
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// LLM-1/1a, CV-11: the JSON request body.
+pub fn build_body(cfg: &Config, req: &Request) -> Result<Vec<u8>, String> {
+    let mut system = cfg.system_prompt.clone();
+    if req.follow_up && !cfg.follow_up_prompt.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(&cfg.follow_up_prompt);
+    }
+    let mut messages = vec![serde_json::json!({"role": "system", "content": system})];
+    for m in &req.messages {
+        match m.role {
+            // Earlier answers go back as plain text; their thinking was never kept.
+            Role::Assistant => {
+                let text: String = m.parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect();
+                messages.push(serde_json::json!({"role": "assistant", "content": text}));
+            }
+            Role::User => {
+                let mut content = Vec::new();
+                for p in &m.parts {
+                    content.push(match p {
+                        Part::Text(t) => serde_json::json!({"type": "text", "text": t}),
+                        Part::Image(i) => {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(i.png()?);
+                            serde_json::json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}})
+                        }
+                    });
+                }
+                messages.push(serde_json::json!({"role": "user", "content": content}));
+            }
+        }
+    }
+    let mut body = serde_json::json!({"model": cfg.model, "stream": true, "messages": messages});
     let obj = body.as_object_mut().unwrap();
     if let Some(m) = cfg.max_tokens {
         obj.insert("max_tokens".into(), m.into());
@@ -49,7 +139,7 @@ pub fn build_body(cfg: &Config, png: &[u8]) -> Vec<u8> {
     for (k, v) in &cfg.request.extra {
         obj.insert(k.clone(), serde_json::to_value(v).unwrap_or(serde_json::Value::Null));
     }
-    serde_json::to_vec(&body).unwrap()
+    Ok(serde_json::to_vec(&body).unwrap())
 }
 
 fn timeouts(cfg: &Config) -> http::Timeouts {
@@ -63,13 +153,10 @@ fn timeouts(cfg: &Config) -> http::Timeouts {
 
 /// Run one request to completion on the current thread, calling `sink` for every event.
 /// Sends nothing more once `cancel` is set.
-pub fn run(cfg: &Config, image: Image, cancel: &Cancel, sink: &mut dyn FnMut(LlmEvent)) {
-    let png = match image {
-        Image::Png(p) => p,
-        Image::Raw(raw, g) => match capture::raw_to_png(&raw, &g) {
-            Ok(p) => p,
-            Err(e) => return sink(LlmEvent::Error(format!("Capture failed: {e}"))),
-        },
+pub fn run(cfg: &Config, req: &Request, cancel: &Cancel, sink: &mut dyn FnMut(LlmEvent)) {
+    let body = match build_body(cfg, req) {
+        Ok(b) => b,
+        Err(e) => return sink(LlmEvent::Error(format!("Capture failed: {e}"))),
     };
     if cancel.is_cancelled() {
         return;
@@ -81,7 +168,6 @@ pub fn run(cfg: &Config, image: Image, cancel: &Cancel, sink: &mut dyn FnMut(Llm
         Ok(u) => u.join("chat/completions"),
         Err(e) => return sink(LlmEvent::Error(e)),
     };
-    let body = build_body(cfg, &png);
     let auth = cfg.api_key.as_ref().map(|k| format!("Bearer {k}"));
     let headers: Vec<(&str, &str)> = auth.iter().map(|a| ("Authorization", a.as_str())).collect();
 
@@ -124,14 +210,14 @@ pub fn run(cfg: &Config, image: Image, cancel: &Cancel, sink: &mut dyn FnMut(Llm
 /// LLM-14: run a request on its own thread. Returns the handle that cancels it.
 pub fn spawn(
     cfg: Config,
-    image: Image,
+    req: Request,
     mut sink: impl FnMut(LlmEvent) + Send + 'static,
 ) -> Cancel {
     let cancel = Cancel::new();
     let c = cancel.clone();
     std::thread::Builder::new()
         .name("llm".into())
-        .spawn(move || run(&cfg, image, &c, &mut sink))
+        .spawn(move || run(&cfg, &req, &c, &mut sink))
         .expect("spawn llm thread");
     cancel
 }
@@ -148,9 +234,43 @@ mod tests {
         .unwrap()
     }
 
+    fn body_of(c: &Config, r: &Request) -> serde_json::Value {
+        serde_json::from_slice(&build_body(c, r).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn cv11_follow_up_body() {
+        let png = |b: &[u8]| Part::Image(Image::Png(b.to_vec()));
+        let mut r = Request::first("Explain.", Image::Png(b"PAGE".to_vec()));
+        r.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text("Answer one.".into())] });
+        r.messages.push(Message { role: Role::User, parts: vec![Part::Text("[earlier question]".into())] });
+        r.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text("Answer two.".into())] });
+        r.messages.push(Message { role: Role::User, parts: vec![Part::Text("Q3".into()), png(b"VIEW"), png(b"INK")] });
+        r.follow_up = true;
+        assert_eq!(r.images().count(), 3);
+        let body = body_of(&cfg(), &r);
+        let m = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = m.iter().map(|x| x["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user", "assistant", "user"]);
+        assert!(m[0]["content"].as_str().unwrap().contains("Follow-up questions"));
+        assert_eq!(m[2]["content"], "Answer one.");
+        assert_eq!(m[3]["content"][0]["text"], "[earlier question]");
+        assert_eq!(m[5]["content"][1]["image_url"]["url"], "data:image/png;base64,VklFVw==");
+        // The first request has no follow-up prompt.
+        let first = body_of(&cfg(), &Request::first("Explain.", Image::Png(b"PAGE".to_vec())));
+        assert!(!first["messages"][0]["content"].as_str().unwrap().contains("Follow-up"));
+    }
+
+    #[test]
+    fn cv7_gray_image_encodes_as_4bit_png() {
+        let png = Image::Gray(vec![0, 255, 128, 255], 2, 2).png().unwrap();
+        let (w, h, px) = capture::decode_png_g4(&png).unwrap();
+        assert_eq!((w, h, px), (2, 2, vec![0, 15, 8, 15]));
+    }
+
     #[test]
     fn llm1_body_shape() {
-        let body: serde_json::Value = serde_json::from_slice(&build_body(&cfg(), b"PNG")).unwrap();
+        let body = body_of(&cfg(), &Request::first("Explain.", Image::Png(b"PNG".to_vec())));
         assert_eq!(body["model"], "m");
         assert_eq!(body["stream"], true);
         assert_eq!(body["messages"][0]["role"], "system");
@@ -165,14 +285,14 @@ mod tests {
         let mut c = cfg();
         c.max_tokens = None;
         c.temperature = None;
-        let body: serde_json::Value = serde_json::from_slice(&build_body(&c, b"x")).unwrap();
+        let body = body_of(&c, &Request::first("u", Image::Png(b"x".to_vec())));
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("temperature").is_none());
     }
 
     #[test]
     fn llm1a_extra_is_merged() {
-        let body: serde_json::Value = serde_json::from_slice(&build_body(&cfg(), b"x")).unwrap();
+        let body = body_of(&cfg(), &Request::first("u", Image::Png(b"x".to_vec())));
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
     }
 
@@ -180,7 +300,7 @@ mod tests {
     fn app4_no_endpoint_is_a_panel_error() {
         let c = Config::default();
         let mut ev = Vec::new();
-        run(&c, Image::Png(vec![1]), &Cancel::new(), &mut |e| ev.push(e));
+        run(&c, &Request::first("u", Image::Png(vec![1])), &Cancel::new(), &mut |e| ev.push(e));
         assert!(matches!(ev.as_slice(), [LlmEvent::Error(m)] if m.contains("endpoint")));
     }
 }

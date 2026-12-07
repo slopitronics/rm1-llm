@@ -33,6 +33,12 @@ pub struct Panel {
 pub struct View {
     pub status: String,
     pub lines: Vec<String>,
+    /// CV-6: show the [✎] button (the answer is complete).
+    pub pen: bool,
+    /// CV-6: the writing sub-panel is open over the lower half.
+    pub writing: bool,
+    /// CV-17: show the [🗑] button (this page has saved questions).
+    pub trash: bool,
 }
 
 impl Panel {
@@ -82,6 +88,43 @@ impl Panel {
         ((usable / self.line_height()) as usize).saturating_sub(1).max(1)
     }
 
+    /// CV-6: lines per page while the writing sub-panel covers the lower half.
+    pub fn lines_per_page_writing(&self) -> usize {
+        let usable = self.write_area().y.saturating_sub(self.margin + BORDER) as f32;
+        ((usable / self.line_height()) as usize).saturating_sub(1).max(1)
+    }
+
+    /// CV-6: the writing sub-panel, in panel coordinates: the lower half of the panel.
+    pub fn write_area(&self) -> Rect {
+        let y = self.rect.h / 2;
+        Rect { x: BORDER, y, w: self.rect.w - 2 * BORDER, h: self.rect.h - BORDER - y }
+    }
+
+    /// CV-6: where ink goes: the sub-panel above its button row.
+    pub fn ink_area(&self) -> Rect {
+        let wa = self.write_area();
+        let top = wa.y + 4;
+        let bottom = self.write_buttons()[0].1.y - 8;
+        Rect { x: wa.x, y: top, w: wa.w, h: bottom - top }
+    }
+
+    /// CV-6: [Clear] [Cancel] [Send] at the bottom right of the sub-panel, panel coordinates.
+    pub fn write_buttons(&self) -> Vec<(Icon, Rect)> {
+        let h = self.icon_size();
+        let inset = self.margin.min(24) + BORDER;
+        let gap = h / 3;
+        let y = self.rect.h - inset - h;
+        let mut x = self.rect.w - inset;
+        let mut out = Vec::new();
+        for icon in [Icon::Send, Icon::Cancel, Icon::Clear] {
+            let w = self.measure(icon.label().unwrap()) as u32 + h;
+            x -= w;
+            out.push((icon, Rect { x, y, w, h }));
+            x -= gap;
+        }
+        out
+    }
+
     pub fn measure(&self, text: &str) -> f32 {
         let mut w = 0.0;
         let mut prev = None;
@@ -122,8 +165,53 @@ impl Panel {
             self.draw_line(&mut img, w, h, left, baseline, line, 0);
             baseline += lh;
         }
-        self.draw_close(&mut img, w);
+        if view.writing {
+            self.draw_writing(&mut img, w, h);
+        }
+        for (icon, r) in self.status_buttons(view.pen, view.trash) {
+            draw_icon(&mut img, w, r, icon, false);
+        }
         img
+    }
+
+    /// CV-6: blank the lower half, a rule above it, dotted lines to write on, the buttons.
+    fn draw_writing(&self, img: &mut [u8], w: usize, h: usize) {
+        let wa = self.write_area();
+        for y in wa.y..wa.y + wa.h {
+            img[y as usize * w + wa.x as usize..y as usize * w + (wa.x + wa.w) as usize].fill(255);
+        }
+        for y in wa.y..wa.y + BORDER {
+            img[y as usize * w..(y as usize + 1) * w].fill(0);
+        }
+        // Dotted lines: pure black dots, so the fast black-and-white refresh used while writing
+        // keeps them (a grey line would flicker to white).
+        let ia = self.ink_area();
+        let step = (self.line_height() * 1.4) as u32;
+        let mut y = ia.y + step;
+        while y + 2 < ia.y + ia.h {
+            for x in (ia.x + self.margin..ia.x + ia.w - self.margin).step_by(10) {
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    img[(y + dy) as usize * w + (x + dx) as usize] = 0;
+                }
+            }
+            y += step;
+        }
+        for (icon, r) in self.write_buttons() {
+            // Outline, then the label centred.
+            for yy in r.y..r.y + r.h {
+                for xx in r.x..r.x + r.w {
+                    let edge = yy < r.y + 3 || yy >= r.y + r.h - 3 || xx < r.x + 3 || xx >= r.x + r.w - 3;
+                    if edge {
+                        img[yy as usize * w + xx as usize] = 0;
+                    }
+                }
+            }
+            let label = icon.label().unwrap();
+            let s = self.scaled();
+            let x = r.x as f32 + (r.w as f32 - self.measure(label)) / 2.0;
+            let baseline = r.y as f32 + (r.h as f32 + s.ascent() + s.descent()) / 2.0;
+            self.draw_line(img, w, h, x, baseline, label, 0);
+        }
     }
 
     /// Diameter of the round buttons: a little taller than a line of text.
@@ -131,26 +219,26 @@ impl Panel {
         (self.line_height() * 1.3).clamp(56.0, 120.0) as u32
     }
 
-    /// UI-13, CV-2: buttons in the status row, in panel coordinates: close at the top right, hide
-    /// to its left.
-    pub fn status_buttons(&self) -> [(Icon, Rect); 2] {
+    /// UI-13, CV-2, CV-6: buttons in the status row, in panel coordinates: close at the top
+    /// right, hide to its left, then the pen (when `pen`), then the bin (when `trash`, CV-17).
+    pub fn status_buttons(&self, pen: bool, trash: bool) -> Vec<(Icon, Rect)> {
         let d = self.icon_size();
         let inset = self.margin.min(24) + BORDER;
         let close = Rect { x: self.rect.w - inset - d, y: inset, w: d, h: d };
-        let hide = Rect { x: close.x - d - d / 2, y: inset, w: d, h: d };
-        [(Icon::Close, close), (Icon::Hide, hide)]
+        let mut out = vec![(Icon::Close, close)];
+        for (icon, on) in [(Icon::Hide, true), (Icon::Pen, pen), (Icon::Trash, trash)] {
+            if on {
+                let x = out.last().unwrap().1.x - d - d / 2;
+                out.push((icon, Rect { x, ..close }));
+            }
+        }
+        out
     }
 
     /// Close button (x, y, diameter) in panel coordinates.
     pub fn close_button(&self) -> (u32, u32, u32) {
-        let r = self.status_buttons()[0].1;
+        let r = self.status_buttons(false, false)[0].1;
         (r.x, r.y, r.w)
-    }
-
-    fn draw_close(&self, img: &mut [u8], w: usize) {
-        for (icon, r) in self.status_buttons() {
-            draw_icon(img, w, r, icon, false);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -192,6 +280,26 @@ pub enum Icon {
     Hide,
     /// Circled up chevron: show the panel again.
     Show,
+    /// Circled pencil: write a follow-up question (CV-6).
+    Pen,
+    /// Circled bin: delete this page's saved questions (CV-17).
+    Trash,
+    /// Text buttons of the writing sub-panel.
+    Clear,
+    Cancel,
+    Send,
+}
+
+impl Icon {
+    /// Text buttons have a label instead of a round symbol.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Icon::Clear => Some("Clear"),
+            Icon::Cancel => Some("Cancel"),
+            Icon::Send => Some("Send"),
+            _ => None,
+        }
+    }
 }
 
 /// Draw a round button with `icon` into a grey image `w` pixels wide. `filled` paints the disc
@@ -206,6 +314,17 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
         Icon::Close => &[((-1.0, -1.0), (1.0, 1.0)), ((-1.0, 1.0), (1.0, -1.0))],
         Icon::Hide => &[((-1.0, -0.4), (0.0, 0.5)), ((0.0, 0.5), (1.0, -0.4))],
         Icon::Show => &[((-1.0, 0.4), (0.0, -0.5)), ((0.0, -0.5), (1.0, 0.4))],
+        // A pencil writing on a line.
+        Icon::Pen => &[((-0.7, 0.6), (0.9, -1.0)), ((-1.1, 1.1), (0.4, 1.1))],
+        // Lid with handle, tapered body.
+        Icon::Trash => &[
+            ((-1.0, -0.7), (1.0, -0.7)),
+            ((-0.35, -1.0), (0.35, -1.0)),
+            ((-0.7, -0.45), (-0.5, 1.1)),
+            ((0.7, -0.45), (0.5, 1.1)),
+            ((-0.5, 1.1), (0.5, 1.1)),
+        ],
+        Icon::Clear | Icon::Cancel | Icon::Send => &[],
     };
     for y in r.y..r.y + r.h {
         for x in r.x..r.x + r.w {
@@ -271,7 +390,7 @@ mod tests {
     #[test]
     fn ui1_render_border_and_text_ink() {
         let p = panel();
-        let img = p.render(&View { status: "thinking…".into(), lines: vec!["Hello world".into()] });
+        let img = p.render(&View { status: "thinking…".into(), lines: vec!["Hello world".into()], ..View::default() });
         let w = p.rect.w as usize;
         assert_eq!(img.len(), p.rect.area());
         assert_eq!(img[0], 0, "border");
@@ -319,12 +438,40 @@ mod tests {
     }
 
     #[test]
+    fn cv6_writing_sub_panel_layout() {
+        let p = Panel::new(test_font(), 48.0, 40, 1404, 1872).unwrap();
+        let wa = p.write_area();
+        let ia = p.ink_area();
+        assert_eq!(wa.y, 468);
+        assert!(ia.y >= wa.y && ia.y + ia.h < p.write_buttons()[0].1.y, "{ia:?}");
+        assert!(ia.h > 250, "room for two lines of writing: {ia:?}");
+        assert!(p.lines_per_page_writing() >= 4 && p.lines_per_page_writing() < p.lines_per_page());
+        // Buttons in a row at the bottom right, inside the panel, not overlapping.
+        let b = p.write_buttons();
+        assert_eq!(b.iter().map(|x| x.0).collect::<Vec<_>>(), [Icon::Send, Icon::Cancel, Icon::Clear]);
+        assert!(b[0].1.x + b[0].1.w < 1404 && b[1].1.x + b[1].1.w < b[0].1.x && b[2].1.x + b[2].1.w < b[1].1.x);
+        // Rendered: the answer's lower half is blanked and the ink area is white between dots.
+        let lines = vec!["text".to_string(); 30];
+        let img = p.render(&View { lines, writing: true, pen: false, ..View::default() });
+        let w = 1404usize;
+        let row_dark = |y: u32| (ia.x + 60..ia.x + ia.w - 60).filter(|&x| img[y as usize * w + x as usize] < 128).count();
+        assert_eq!(row_dark(ia.y + 10), 0, "no answer text under the ink area");
+        assert!(row_dark(wa.y) > 1000, "rule above the sub-panel");
+        // Pen button only when asked for.
+        assert_eq!(p.status_buttons(false, false).len(), 2);
+        assert_eq!(p.status_buttons(true, false)[2].0, Icon::Pen);
+        let all = p.status_buttons(true, true);
+        assert_eq!(all.iter().map(|b| b.0).collect::<Vec<_>>(), [Icon::Close, Icon::Hide, Icon::Pen, Icon::Trash]);
+        assert!(all[3].1.x > 900, "status row keeps room for text: {:?}", all[3].1);
+    }
+
+    #[test]
     fn ui14_fallback_font_draws_maths_symbols() {
         let math = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/fonts/NotoSansMath-Regular.ttf")).unwrap();
         let plain = Panel::new(test_font(), 48.0, 40, 1404, 1872).unwrap();
         let with = Panel::new(test_font(), 48.0, 40, 1404, 1872).unwrap().with_fallback(math).unwrap();
         // Without the fallback, ∫ and ∞ are the same "missing" box; with it they differ.
-        let ink = |p: &Panel, t: &str| p.render(&View { status: String::new(), lines: vec![t.into()] });
+        let ink = |p: &Panel, t: &str| p.render(&View { lines: vec![t.into()], ..View::default() });
         assert_eq!(ink(&plain, "∫"), ink(&plain, "∞"));
         assert_ne!(ink(&with, "∫"), ink(&with, "∞"));
         // Characters the main font has are unchanged by the fallback.

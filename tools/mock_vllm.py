@@ -56,27 +56,45 @@ def png_info(data: bytes):
     return w, h, depth, ctype
 
 
+MAX_IMAGES = 8  # like the Spark's vLLM (--limit-mm-per-prompt image 8), CV-13
+
+
 def validate(body: dict):
-    """LLM-1 shape check. Returns (ok, reason, png_bytes)."""
+    """LLM-1 / CV-11 shape check. Returns (ok, reason, pngs): every image, in order; the first
+    is the page."""
     try:
         assert body.get("stream") is True, "stream must be true"
         assert isinstance(body.get("model"), str) and body["model"], "model missing"
         msgs = body["messages"]
         assert msgs[0]["role"] == "system", "first message must be system"
+        roles = [m["role"] for m in msgs[1:]]
+        want = ["user" if i % 2 == 0 else "assistant" for i in range(len(roles))]
+        assert roles == want and roles[-1] == "user", f"roles {roles}: want user/assistant turns ending with user"
         user = msgs[1]
-        assert user["role"] == "user", "second message must be user"
-        parts = {p["type"]: p for p in user["content"]}
-        assert "text" in parts and parts["text"]["text"], "user text missing"
-        url = parts["image_url"]["image_url"]["url"]
+        texts = [p for p in user["content"] if p["type"] == "text"]
+        assert texts and texts[0]["text"], "user text missing"
+        pngs = []
         prefix = "data:image/png;base64,"
-        assert url.startswith(prefix), "image must be a base64 PNG data URL"
-        png = base64.b64decode(url[len(prefix):], validate=True)
-        w, h, depth, ctype = png_info(png)
-        assert ctype == 0, f"PNG colour type {ctype}, want 0 (greyscale)"
-        assert depth == 4, f"PNG bit depth {depth}, want 4"
+        for m in msgs[1:]:
+            if m["role"] == "assistant":
+                assert isinstance(m["content"], str), "assistant content must be text"
+                continue
+            for p in m["content"]:
+                if p["type"] != "image_url":
+                    continue
+                url = p["image_url"]["url"]
+                assert url.startswith(prefix), "image must be a base64 PNG data URL"
+                png = base64.b64decode(url[len(prefix):], validate=True)
+                w, h, depth, ctype = png_info(png)
+                assert ctype == 0, f"PNG colour type {ctype}, want 0 (greyscale)"
+                assert depth == 4, f"PNG bit depth {depth}, want 4"
+                pngs.append(png)
+        assert pngs, "no image"
+        assert len(pngs) <= MAX_IMAGES, f"{len(pngs)} images, limit {MAX_IMAGES}"
         if state["expect"]:
+            w, h, _, _ = png_info(pngs[0])
             assert (w, h) == state["expect"], f"PNG size {w}x{h}, want {state['expect']}"
-        return True, "", png
+        return True, "", pngs
     except (AssertionError, KeyError, IndexError, TypeError, ValueError) as e:
         return False, str(e) or type(e).__name__, None
 
@@ -119,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except ValueError:
             return self.send_json(400, {"error": {"message": "body is not JSON"}})
-        ok, reason, png = validate(body)
+        ok, reason, pngs = validate(body)
         with lock:
             state["count"] += 1
             n = state["count"]
@@ -127,13 +145,15 @@ class Handler(BaseHTTPRequestHandler):
             os.makedirs(state["save"], exist_ok=True)
             with open(os.path.join(state["save"], f"req{n:03d}.json"), "w") as f:
                 slim = json.loads(json.dumps(body))
-                try:
-                    slim["messages"][1]["content"][1]["image_url"]["url"] = "<png>"
-                except (KeyError, IndexError, TypeError):
-                    pass
+                for m in slim.get("messages", []):
+                    for p in m.get("content") if isinstance(m.get("content"), list) else []:
+                        if isinstance(p, dict) and "image_url" in p:
+                            p["image_url"]["url"] = "<png>"
                 json.dump({"valid": ok, "reason": reason, "body": slim}, f, indent=1)
-            if png:
-                with open(os.path.join(state["save"], f"req{n:03d}.png"), "wb") as f:
+            # reqNNN.png is the page; later images (view, question) are reqNNN-2.png, ...
+            for i, png in enumerate(pngs or []):
+                name = f"req{n:03d}.png" if i == 0 else f"req{n:03d}-{i + 1}.png"
+                with open(os.path.join(state["save"], name), "wb") as f:
                     f.write(png)
         if not ok:
             return self.send_json(400, {"error": {"message": f"mock: invalid request: {reason}"}})

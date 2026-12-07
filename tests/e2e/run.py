@@ -13,7 +13,9 @@ What it does:
      device, checks the request arrived, captures the screen while the panel is up, taps the
      answer (must not close, CV-1), drags the page view (must scroll, CV-3), taps the close
      button, then checks the screen is restored and no grab is left.
-  4. Error flows (mock only): server error and unreachable server.
+  4. With --pen (mock only): the conversation flow: a highlight, a written question and Send,
+     injected as pen events, only after checking the daemon holds the pen grab.
+  5. Error flows (mock only): server error and unreachable server.
 
 Injected touches reach xochitl too (before our grab), exactly like real thumbs. Two thumbs
 resting in the corners do nothing in xochitl (measured, specs/input.md), but run this on a
@@ -36,8 +38,9 @@ REMOTE = "/home/root/rm1-llm/test"
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 
 # struct input_event on armv7: u32 sec, u32 usec, u16 type, u16 code, i32 value
-EV_SYN, EV_ABS = 0, 3
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 SLOT, TRACK, PX, PY = 0x2F, 0x39, 0x35, 0x36
+BTN_TOOL_PEN, BTN_TOUCH, ABS_X, ABS_Y = 320, 330, 0, 1
 
 results = []
 
@@ -53,6 +56,26 @@ def syn():
 def raw_for_screen(x, y):
     """Inverse of the measured mapping (specs/input.md IN-4)."""
     return round(767 - x * 768 / 1404), round(1023 - y * 1024 / 1872)
+
+
+def pen_raw(x, y):
+    """Inverse of the pen mapping (specs/conversation.md C0): screen x runs along the
+    digitizer's Y, screen y down its X from the top."""
+    return round(20967 - y * 20968 / 1872), round(x * 15726 / 1404)
+
+
+def pen_frame(x, y, down, in_range=True):
+    rx, ry = pen_raw(x, y)
+    return (ev(EV_KEY, BTN_TOOL_PEN, int(in_range)) + ev(EV_KEY, BTN_TOUCH, int(down))
+            + ev(EV_ABS, ABS_X, rx) + ev(EV_ABS, ABS_Y, ry) + syn())
+
+
+def pen_stroke(points):
+    """Hover at the first point, pen down along `points`, lift (still in range)."""
+    b = pen_frame(*points[0], False)
+    for p in points:
+        b += pen_frame(*p, True)
+    return b + pen_frame(*points[-1], False)
 
 
 def frame(contacts):
@@ -153,6 +176,10 @@ class Session:
                 line = f'endpoint = "{endpoint}"'
             if line.startswith("hold_s = "):
                 line = "hold_s = 2.0"
+            if line.startswith('dir = "/home/root/rm1-llm/conversations"'):
+                # Never into the real conversations: the open page is one of the user's.
+                line = f'dir = "{REMOTE}/conversations"'
+
             if line.startswith("first_token_s") and self.a.target == "mock":
                 line = "first_token_s = 5.0"
             lines.append(line)
@@ -163,6 +190,7 @@ class Session:
         put(self.host, p, f"{REMOTE}/e2e.toml")
         out = sh(self.host, f"cd {REMOTE} && ./rm1-llm --config e2e.toml devices")
         self.touch = [l.split()[1] for l in out.splitlines() if l.startswith("touch")][0]
+        self.pen = [l.split()[1] for l in out.splitlines() if l.startswith("pen")][0]
 
     def start_mock(self, scenario="ok"):
         self.stop_mock()
@@ -191,15 +219,35 @@ class Session:
         sh(self.host, f"cd {REMOTE} && (nohup ./rm1-llm --config e2e.toml run > /tmp/rm1-e2e.log 2>&1 &) ; sleep 1; pidof rm1-llm")
 
     def stop_daemon(self):
+        # Peak memory of the test daemon (APP-11), into its log, before stopping it.
+        sh(self.host, "for p in $(pidof rm1-llm); do grep VmHWM /proc/$p/status >> /tmp/rm1-e2e.log; done", check=False)
         sh(self.host, "killall rm1-llm 2>/dev/null; sleep 1; true", check=False)
         return sh(self.host, "cat /tmp/rm1-e2e.log; rm -f /tmp/rm1-e2e.log", check=False)
 
     # --- actions -------------------------------------------------------------
-    def inject(self, data, name):
+    def inject(self, data, name, dev=None):
         p = os.path.join(self.tmp, name)
         open(p, "wb").write(data)
         put(self.host, p, f"/tmp/{name}")
-        sh(self.host, f"cat /tmp/{name} > {self.touch}; rm -f /tmp/{name}")
+        sh(self.host, f"cat /tmp/{name} > {dev or self.touch}; rm -f /tmp/{name}")
+
+    def pen_held(self):
+        """Pen injection is only safe while our daemon holds the pen grab: otherwise the
+        strokes would land in xochitl's document."""
+        out = sh(self.host, f"cd {REMOTE} && ./rm1-llm --config e2e.toml devices --check-grab", check=False)
+        return any(l.startswith("pen") and "HELD" in l for l in out.splitlines())
+
+    def inject_pen(self, data, name):
+        if not self.pen_held():
+            raise RuntimeError("pen not grabbed by the daemon: refusing to inject pen events")
+        self.inject(data, name, self.pen)
+
+    def log_line(self, key):
+        log = sh(self.host, "cat /tmp/rm1-e2e.log", check=False)
+        for line in log.splitlines():
+            if key in line:
+                return line.split(key, 1)[1].split()
+        raise RuntimeError(f"no '{key}' in the daemon log")
 
     def hold_thumbs(self, seconds):
         tl, br = (200, 150), (1250, 1780)
@@ -275,12 +323,18 @@ class Session:
         check(f"{label}: panel border drawn (UI-1)", border)
         _, _, pp = png_pixels(panned)
         check(f"{label}: tap on the answer didn't close (CV-1)", any(pp[y] != pb[y] for y in panel_rows))
-        # The drag goes through touch units (~1.8 screen px each), so allow a few px either way;
-        # at 1x the view must be pixel-exact (CV-5), so most rows match at the best shift.
+        # The drag goes through touch units (~1.8 screen px each), so allow a few px either way.
+        # At 1x the view must be sharp (CV-5): at the best shift most rows match to within one
+        # grey level (the page view's grey is rebuilt from xochitl's not-quite-grey RGB565; a
+        # blurred or misaligned view differs by far more at every edge).
         rows = range(60, 880)
-        best, shift = max((sum(pp[y] == pb[y + s] for y in rows), s) for s in range(390, 411))
+
+        def close(a, b):
+            return all(abs(x - y) <= 1 for x, y in zip(a, b))
+        best, shift = max((sum(close(pp[y], pb[y + s]) for y in rows), s) for s in range(390, 411))
+        exact = sum(pp[y] == pb[y + shift] for y in rows)
         check(f"{label}: drag scrolled the page view, sharp (CV-3, CV-5)", best >= 0.95 * len(rows),
-              f"best shift {shift} px: {best}/{len(rows)} rows identical")
+              f"best shift {shift} px: {best}/{len(rows)} rows within 1 grey level, {exact} exact")
         check(f"{label}: screen restored exactly (UI-12)", pa == pb)
         ok, detail = self.grabs_free()
         check(f"{label}: grabs released (IN-7)", ok, detail.replace("\n", " | "))
@@ -291,15 +345,81 @@ class Session:
         return log, during
 
 
+def conversation_flow(s):
+    """CV-6..11 on the device, against the mock: highlight on the page view, write a question,
+    press Send with the pen; the mock must get a valid follow-up with the page, the view and the
+    question; afterwards the screen is restored exactly (no ink reached xochitl)."""
+    label = "conversation"
+    before = s.capture(f"{label}-before")
+    s.start_daemon()
+    try:
+        s.hold_thumbs(2.6)
+        time.sleep(4)
+        # A highlight under printed text in the page view (top half).
+        s.inject_pen(pen_stroke([(200 + i * 15, 400) for i in range(21)]), "mark.bin")
+        time.sleep(1.5)
+        x, y, w, h = map(int, s.log_line("ink area "))
+        yy = y + h // 2
+        # "A question": a zig-zag in the ink area.
+        s.inject_pen(pen_stroke([(300 + i * 10, yy + (20 if i % 2 else -20)) for i in range(40)]), "ink.bin")
+        time.sleep(1.0)
+        written = s.capture(f"{label}-written")
+        sx, sy = map(int, s.log_line("button Send at "))
+        s.inject_pen(pen_stroke([(sx, sy), (sx, sy)]) + pen_frame(sx, sy, False, False), "send.bin")
+        time.sleep(4)
+        answered = s.capture(f"{label}-answered")
+        time.sleep(1.2)  # past palm rejection after the pen left
+        cx, cy = map(int, s.log_line("button Close at "))
+        s.tap(cx, cy)
+        time.sleep(2.0)
+        after = s.capture(f"{label}-after")
+    finally:
+        log = s.stop_daemon()
+    open(os.path.join(s.tmp, f"{label}.log"), "w").write(log)
+    reqs = s.requests()
+    check(f"{label}: two requests (CV-7)", len(reqs) == 2, str(reqs))
+    if len(reqs) == 2:
+        r = json.load(open(os.path.join(s.mock_dir, reqs[1])))
+        roles = [m["role"] for m in r["body"]["messages"]]
+        check(f"{label}: follow-up valid, turns in order (CV-11)", r["valid"] and roles == ["system", "user", "assistant", "user"],
+              f"{r['reason']} {roles}")
+        view = os.path.join(s.mock_dir, "req002-2.png")
+        q = os.path.join(s.mock_dir, "req002-3.png")
+        if os.path.exists(view) and os.path.exists(q):
+            vw, vh, vp = png_pixels(view)
+            grey = sum(1 for x in range(220, 480) if 5 <= vp[400][x] <= 10)
+            check(f"{label}: view image is the top half, mark in grey (CV-10a/b)", (vw, vh) == (1404, 936) and grey > 200,
+                  f"{vw}x{vh}, {grey} grey px on the mark row")
+            qw, qh, _ = png_pixels(q)
+            check(f"{label}: question cropped to the writing (CV-7)", 400 <= qw <= 460 and 80 <= qh <= 110, f"{qw}x{qh}")
+        else:
+            check(f"{label}: view and question images sent", False, str(os.listdir(s.mock_dir)))
+    _, _, pw = png_pixels(written)
+    inked = sum(1 for x in range(320, 680) for y in range(yy - 25, yy + 26) if pw[y][x] == 0)
+    check(f"{label}: live ink drawn under the pen (CV-6)", inked > 300, f"{inked} black px")
+    _, _, pa = png_pixels(answered)
+    _, _, pb = png_pixels(before)
+    check(f"{label}: sent mark shown black in the view (CV-10b)", sum(1 for x in range(220, 480) if pa[400][x] == 0) > 200)
+    check(f"{label}: screen restored exactly, no ink in xochitl (UI-12, CV-10)", png_pixels(after)[2] == pb)
+    ok, detail = s.grabs_free()
+    check(f"{label}: grabs released (IN-7)", ok, detail.replace("\n", " | "))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="root@192.168.1.191")
     ap.add_argument("--target", choices=["mock", "live"], default="mock")
     ap.add_argument("--endpoint", default="http://192.168.1.5:8000/v1")
     ap.add_argument("--keep", action="store_true", help="keep captures in the temp dir")
+    ap.add_argument("--pen", action="store_true",
+                    help="also run the conversation flow, which injects pen strokes (only while the daemon holds the pen grab)")
     a = ap.parse_args()
     s = Session(a)
     print(f"artifacts: {s.tmp}")
+    # The installed service would react to the injected thumbs too: stop it for the run.
+    service = sh(a.host, "systemctl is-active rm1-llm", check=False).strip() == "active"
+    if service:
+        sh(a.host, "systemctl stop rm1-llm")
     try:
         if a.target == "mock":
             port = s.start_mock("ok")
@@ -310,6 +430,14 @@ def main():
             ok = len(reqs) == 1 and json.load(open(os.path.join(s.mock_dir, reqs[0])))["valid"]
             check("mock-ok: one valid request from the tablet (LLM-4)", ok, str(reqs))
             check("mock-ok: stream finished (Done)", "Done after" in log)
+            saved = sh(a.host, f"ls {REMOTE}/conversations/*/page-*/ 2>/dev/null; rm -rf {REMOTE}/conversations", check=False)
+            check("mock-ok: conversation saved for the open page (CV-14, CV-15)",
+                  "conversation.json" in saved and "q1-page.png" in saved, saved.replace("\n", " "))
+
+            if a.pen:
+                port = s.start_mock("ok")
+                s.deploy(f"http://{me}:{port}/v1")
+                conversation_flow(s)
 
             port = s.start_mock("http_500")
             s.deploy(f"http://{me}:{port}/v1")
@@ -327,6 +455,8 @@ def main():
     finally:
         s.stop_mock()
         sh(a.host, "killall rm1-llm 2>/dev/null; true", check=False)
+        if service:
+            sh(a.host, "systemctl start rm1-llm", check=False)
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed. Artifacts in {s.tmp}")
     sys.exit(1 if failed else 0)
