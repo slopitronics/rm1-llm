@@ -1,0 +1,33 @@
+I: Bus=0018 Vendor=2d1f Product=0025 Version=0736
+N: Name="Wacom I2C Digitizer"
+P: Phys=
+S: Sysfs=/devices/soc0/soc/2100000.aips-bus/21a4000.i2c/i2c-1/1-0009/input/input0
+U: Uniq=
+H: Handlers=event0 
+B: PROP=0
+B: EV=b
+B: KEY=1c03 0 0 0 0 0 0 0 0 0 0
+B: ABS=f000003
+
+I: Bus=0019 Vendor=0001 Product=0001 Version=0100
+N: Name="gpio-keys"
+P: Phys=gpio-keys/input0
+S: Sysfs=/devices/soc0/gpio-keys/input/input1
+U: Uniq=
+H: Handlers=kbd event1 
+B: PROP=0
+B: EV=3
+B: KEY=8000 100640 0 0 0
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name="cyttsp5_mt"
+P: Phys=2-0024/input0
+S: Sysfs=/devices/soc0/soc/2100000.aips-bus/21a8000.i2c/i2c-2/2-0024/input/input2
+U: Uniq=
+H: Handlers=event2 
+B: PROP=2
+B: EV=f
+B: KEY=0
+B: REL=0
+B: ABS=6f38000 2000000
+

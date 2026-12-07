@@ -1,0 +1,27 @@
+# Build output (cargo; also target/ dirs in any subfolder)
+target/
+
+# Python bytecode and environments
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local config and device data: config.toml holds the endpoint (and an API key, if any);
+# raw framebuffer dumps and captures can show private pages or the root password.
+config.toml
+*.raw
+/captures/
+*.tmp
+
+# Secrets
+.env
+*.key
+*.pem
+
+# Editor and OS clutter
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

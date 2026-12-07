@@ -1,0 +1,469 @@
+//! rm1-llm command line (specs/app.md). One binary, several modes:
+//!
+//!   rm1-llm [run]                         daemon: hot corners → capture → ask → panel
+//!   rm1-llm capture OUT.png               screen → 4-bit grey PNG
+//!   rm1-llm capture --from-raw DUMP --width W --height H --stride S OUT.png
+//!   rm1-llm ask IN.png                    send a PNG, stream the answer to stdout
+//!   rm1-llm show TEXT|- [--seconds N]     draw the panel with TEXT, restore after N s
+//!   rm1-llm devices [--check-grab]        list input devices (and test grabbing)
+//!
+//! Global: --config PATH (default /home/root/rm1-llm/config.toml)
+
+use rm1_llm::app::{App, Platform, Screen, Settings};
+use rm1_llm::capture::{self, Geometry};
+use rm1_llm::config::{self, Config};
+use rm1_llm::device::{self, EvDev, Fb};
+use rm1_llm::http::Cancel;
+use rm1_llm::llm::{self, Image, LlmEvent};
+use rm1_llm::panel::{Panel, View};
+use rm1_llm::touch::{self, MtTracker, TouchMap};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: rm1-llm [--config PATH] [run | capture OUT.png | capture --from-raw DUMP --width W \
+         --height H --stride S OUT.png | ask IN.png | show TEXT|- [--seconds N] | devices [--check-grab]]"
+    );
+    std::process::exit(2);
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path = PathBuf::from(config::DEFAULT_PATH);
+    if let Some(i) = args.iter().position(|a| a == "--config") {
+        if i + 1 >= args.len() {
+            usage();
+        }
+        config_path = PathBuf::from(args.remove(i + 1));
+        args.remove(i);
+    }
+    let cfg = match Config::load(&config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let mode = args.first().map(String::as_str).unwrap_or("run");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    let result = match mode {
+        "run" => run(cfg),
+        "capture" => cmd_capture(rest),
+        "ask" => cmd_ask(cfg, rest),
+        "show" => cmd_show(cfg, rest),
+        "devices" => cmd_devices(cfg, rest),
+        "spike-pan" => cmd_spike_pan(),
+        "-h" | "--help" | "help" => usage(),
+        _ => usage(),
+    };
+    if let Err(e) = result {
+        eprintln!("rm1-llm: {e}");
+        std::process::exit(1);
+    }
+}
+
+type Res = Result<(), String>;
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn positional(args: &[String]) -> Vec<&String> {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a.starts_with("--") {
+            skip = !matches!(a.as_str(), "--check-grab");
+            continue;
+        }
+        out.push(a);
+    }
+    out
+}
+
+// --- capture --------------------------------------------------------------------------------
+
+fn cmd_capture(args: &[String]) -> Res {
+    let out = positional(args).first().map(|s| s.to_string()).unwrap_or_else(|| usage());
+    let t0 = Instant::now();
+    let png = if let Some(raw_path) = flag(args, "--from-raw") {
+        let num = |n: &str| flag(args, n).and_then(|v| v.parse::<u32>().ok()).unwrap_or_else(|| usage());
+        let g = Geometry { width: num("--width"), height: num("--height"), stride: num("--stride"), yoffset: 0 };
+        let raw = std::fs::read(&raw_path).map_err(|e| format!("{raw_path}: {e}"))?;
+        capture::raw_to_png(&raw, &g)?
+    } else {
+        let mut fb = Fb::open("/dev/fb0").map_err(|e| format!("/dev/fb0: {e}"))?;
+        let (raw, g) = fb.capture();
+        let t1 = t0.elapsed();
+        let png = capture::raw_to_png(&raw, &g)?;
+        eprintln!("geometry {}x{} stride {} | copy {:?} | encode {:?}", g.width, g.height, g.stride, t1, t0.elapsed() - t1);
+        png
+    };
+    std::fs::write(&out, &png).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!("wrote {out} ({} bytes) in {:?}", png.len(), t0.elapsed());
+    Ok(())
+}
+
+// --- ask ------------------------------------------------------------------------------------
+
+fn cmd_ask(cfg: Config, args: &[String]) -> Res {
+    let path = positional(args).first().map(|s| s.to_string()).unwrap_or_else(|| usage());
+    let png = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let t0 = Instant::now();
+    let mut first: Option<Duration> = None;
+    let mut thinking = false;
+    let mut result = Ok(());
+    llm::run(&cfg, Image::Png(png), &Cancel::new(), &mut |ev| match ev {
+        LlmEvent::Thinking => {
+            if !thinking {
+                eprintln!("[thinking… {:?}]", t0.elapsed());
+                thinking = true;
+            }
+        }
+        LlmEvent::Text(t) => {
+            first.get_or_insert(t0.elapsed());
+            print!("{t}");
+            let _ = std::io::stdout().flush();
+        }
+        LlmEvent::Truncated => print!("…"),
+        LlmEvent::Done => println!(),
+        LlmEvent::Error(e) => result = Err(e),
+    });
+    eprintln!("[first answer token {:?}, total {:?}]", first, t0.elapsed());
+    result
+}
+
+// --- show -----------------------------------------------------------------------------------
+
+fn load_panel(cfg: &Config, width: u32, height: u32) -> Result<Panel, String> {
+    let font = std::fs::read(&cfg.ui.font_path).map_err(|e| format!("font {}: {e}", cfg.ui.font_path))?;
+    let panel = Panel::new(font, cfg.ui.font_size, cfg.ui.margin_px, width, height)?;
+    match std::fs::read(&cfg.ui.fallback_font_path) {
+        Ok(fb) => panel.with_fallback(fb),
+        Err(e) => {
+            eprintln!("rm1-llm: no fallback font {}: {e} (maths symbols will show as boxes)", cfg.ui.fallback_font_path);
+            Ok(panel)
+        }
+    }
+}
+
+/// UI-8: draw the panel with given text, wait, restore. No input handling (safe to run
+/// over SSH while xochitl runs).
+fn cmd_show(cfg: Config, args: &[String]) -> Res {
+    let arg = positional(args).first().map(|s| s.to_string()).unwrap_or_else(|| usage());
+    let text = if arg == "-" {
+        std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?
+    } else {
+        arg
+    };
+    let secs: u64 = flag(args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(10);
+    let mut fb = Fb::open("/dev/fb0").map_err(|e| format!("/dev/fb0: {e}"))?;
+    let (w, h) = fb.size();
+    let panel = load_panel(&cfg, w, h)?;
+    let body = rm1_llm::text::clean_markdown(&text);
+    let lines = rm1_llm::text::wrap(&body, panel.text_width(), &|s| panel.measure(s));
+    let pages = rm1_llm::text::paginate(&lines, panel.lines_per_page());
+    let status = if pages.len() > 1 { format!("page 1/{}", pages.len()) } else { String::new() };
+    let r = panel.rect;
+    let saved = fb.read_rect(r);
+    let t0 = Instant::now();
+    let img = panel.render(&View { status, lines: pages[0].clone() });
+    let t_render = t0.elapsed();
+    fb.write_rect(r, &rm1_llm::app::gray_to_rgb565(&img));
+    fb.refresh(r, false);
+    eprintln!("drawn: render {:?}, total {:?}; restoring in {secs} s", t_render, t0.elapsed());
+    install_signals();
+    let until = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < until && !SHUTDOWN.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    fb.write_rect(r, &saved);
+    fb.refresh(rm1_llm::panel::Rect { x: 0, y: 0, w, h }, true);
+    eprintln!("restored");
+    Ok(())
+}
+
+// --- spike-pan (conversation.md C0: measure page-view redraw) -----------------------------
+
+/// Simulates dragging a zoomed page view in the top half with several waveforms, timing
+/// render, copy and panel refresh (waited for). Restores the screen at the end.
+fn cmd_spike_pan() -> Res {
+    use rm1_llm::viewer::snapshot_gray;
+    let mut fb = Fb::open("/dev/fb0").map_err(|e| format!("/dev/fb0: {e}"))?;
+    let (w, h) = fb.size();
+    let full = rm1_llm::panel::Rect { x: 0, y: 0, w, h };
+    let saved = fb.read_rect(full);
+    let t = Instant::now();
+    let (raw, geom) = fb.capture();
+    let page = snapshot_gray(&raw, &geom);
+    eprintln!("snapshot → grey {:?}", t.elapsed());
+    let view = rm1_llm::panel::Rect { x: 0, y: 0, w, h: h / 2 };
+    // Run, then always restore the screen, even on error.
+    let result = spike_pan_run(&mut fb, &page, w, h, view);
+    fb.write_rect(full, &saved);
+    fb.refresh(full, true);
+    eprintln!("restored");
+    result
+}
+
+fn spike_pan_run(fb: &mut Fb, page: &[u8], w: u32, h: u32, view: rm1_llm::panel::Rect) -> Res {
+    use rm1_llm::device::{WAVEFORM_A2, WAVEFORM_DU, WAVEFORM_GC16, WAVEFORM_GC16_FAST};
+    use rm1_llm::viewer::{ViewPos, render};
+    for (name, wave) in [("A2", WAVEFORM_A2), ("DU", WAVEFORM_DU), ("GC16_FAST", WAVEFORM_GC16_FAST), ("GC16", WAVEFORM_GC16)] {
+        for zoom in [1.0f32, 2.0] {
+            let (mut tr, mut tc, mut tf) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+            let frames = 8;
+            for i in 0..frames {
+                let pos = ViewPos { zoom, cx: 702.0, cy: 300.0 + i as f32 * 60.0 }.clamped(w, h, view.w, view.h);
+                let t = Instant::now();
+                let img = render(page, w, h, pos, view.w, view.h);
+                tr += t.elapsed();
+                let t = Instant::now();
+                fb.write_rect(view, &rm1_llm::app::gray_to_rgb565(&img));
+                tc += t.elapsed();
+                let t = Instant::now();
+                let m = fb.send_update_wave(view, false, wave).map_err(|e| e.to_string())?;
+                fb.wait_update(m).map_err(|e| e.to_string())?;
+                tf += t.elapsed();
+            }
+            let n = frames as u32;
+            eprintln!("{name:9} zoom {zoom}: render {:?}  copy {:?}  refresh {:?}  per frame", tr / n, tc / n, tf / n);
+        }
+        let t = Instant::now();
+        let m = fb.send_update_wave(view, false, WAVEFORM_GC16).map_err(|e| e.to_string())?;
+        fb.wait_update(m).map_err(|e| e.to_string())?;
+        eprintln!("{name:9} then clean GC16 of the page view: {:?}", t.elapsed());
+    }
+    Ok(())
+}
+
+// --- devices --------------------------------------------------------------------------------
+
+fn cmd_devices(cfg: Config, args: &[String]) -> Res {
+    let check = args.iter().any(|a| a == "--check-grab");
+    let mut missing = false;
+    for (role, name) in [("pen", &cfg.input.pen_name), ("touch", &cfg.input.touch_name), ("buttons", &cfg.input.buttons_name)] {
+        match device::find_device(name) {
+            Ok(path) => {
+                let mut line = format!("{role:8} {path:20} {name}");
+                if check {
+                    let d = EvDev::open(&path).map_err(|e| format!("{path}: {e}"))?;
+                    match d.grab(true) {
+                        Ok(()) => {
+                            let _ = d.grab(false);
+                            line.push_str("  grab: free");
+                        }
+                        Err(e) => line.push_str(&format!("  grab: HELD ({e})")),
+                    }
+                }
+                println!("{line}");
+            }
+            Err(e) => {
+                println!("{role:8} MISSING: {e}");
+                missing |= role != "pen";
+            }
+        }
+    }
+    if missing { Err("required input device missing".into()) } else { Ok(()) }
+}
+
+// --- run (daemon) ---------------------------------------------------------------------------
+
+enum Msg {
+    Touch(Vec<touch::Contact>),
+    Key(u16, bool),
+    Llm(u64, LlmEvent),
+}
+
+struct RealPlatform {
+    cfg: Config,
+    tx: Sender<Msg>,
+    touch: EvDev,
+    keys: EvDev,
+    pen: Option<EvDev>,
+    cancels: HashMap<u64, Cancel>,
+}
+
+impl Platform for RealPlatform {
+    fn grab_keys_and_pen(&mut self, on: bool) {
+        if let Err(e) = self.keys.grab(on) {
+            eprintln!("grab buttons {on}: {e}");
+        }
+        if let Some(p) = &self.pen {
+            if let Err(e) = p.grab(on) {
+                eprintln!("grab pen {on}: {e}");
+            }
+        }
+    }
+
+    fn grab_touch(&mut self, on: bool) {
+        if let Err(e) = self.touch.grab(on) {
+            eprintln!("grab touch {on}: {e}");
+        }
+    }
+
+    fn start_request(&mut self, id: u64, image: Image) {
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        let cancel = Cancel::new();
+        self.cancels.insert(id, cancel.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let png = match image {
+                Image::Raw(raw, g) => match capture::raw_to_png(&raw, &g) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx.send(Msg::Llm(id, LlmEvent::Error(format!("Capture failed: {e}"))));
+                        return;
+                    }
+                },
+                Image::Png(p) => p,
+            };
+            eprintln!("[{id}] encoded {} bytes in {:?}", png.len(), t0.elapsed());
+            save_capture(&cfg, &png);
+            llm::run(&cfg, Image::Png(png), &cancel, &mut |ev| {
+                if matches!(ev, LlmEvent::Done | LlmEvent::Error(_)) {
+                    eprintln!("[{id}] {ev:?} after {:?}", t0.elapsed());
+                }
+                let _ = tx.send(Msg::Llm(id, ev));
+            });
+        });
+    }
+
+    fn cancel_request(&mut self, id: u64) {
+        if let Some(c) = self.cancels.remove(&id) {
+            c.cancel();
+        }
+    }
+}
+
+/// CAP-8: keep the last N captures for debugging.
+fn save_capture(cfg: &Config, png: &[u8]) {
+    if cfg.captures.keep == 0 {
+        return;
+    }
+    let dir = std::path::Path::new(&cfg.captures.dir);
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = std::fs::write(dir.join(format!("capture-{secs}.png")), png);
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut files: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+        files.sort();
+        while files.len() > cfg.captures.keep as usize {
+            let _ = std::fs::remove_file(files.remove(0));
+        }
+    }
+}
+
+fn install_signals() {
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    }
+}
+
+fn spawn_reader(mut dev: EvDev, tx: Sender<Msg>, touch_map: Option<TouchMap>) {
+    std::thread::spawn(move || {
+        let mut mt = touch_map.map(MtTracker::new);
+        loop {
+            let events = match dev.read() {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("input read failed: {e}");
+                    return;
+                }
+            };
+            for (t, c, v) in events {
+                if let Some(mt) = mt.as_mut() {
+                    if let Some(contacts) = mt.feed(t, c, v) {
+                        if tx.send(Msg::Touch(contacts)).is_err() {
+                            return;
+                        }
+                    }
+                } else if t == touch::EV_KEY && v != 2 {
+                    if tx.send(Msg::Key(c, v == 1)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn run(cfg: Config) -> Res {
+    let fb = Fb::open("/dev/fb0").map_err(|e| format!("/dev/fb0: {e}"))?;
+    let (w, h) = fb.size();
+    let panel = load_panel(&cfg, w, h)?;
+    let open = |name: &str| -> Result<EvDev, String> {
+        let p = device::find_device(name).map_err(|e| e.to_string())?;
+        EvDev::open(&p).map_err(|e| format!("{p}: {e}"))
+    };
+    let touch_dev = open(&cfg.input.touch_name)?;
+    let keys_dev = open(&cfg.input.buttons_name)?;
+    let pen_dev = if cfg.input.grab_pen { open(&cfg.input.pen_name).ok() } else { None };
+    let map = TouchMap {
+        x_max: touch_dev.abs_max(touch::ABS_MT_POSITION_X).unwrap_or(767),
+        y_max: touch_dev.abs_max(touch::ABS_MT_POSITION_Y).unwrap_or(1023),
+        width: w,
+        height: h,
+    };
+    eprintln!("rm1-llm: screen {w}x{h}, touch range {}x{}, endpoint {:?}", map.x_max, map.y_max, cfg.endpoint);
+    // For the e2e harness, which taps the buttons.
+    for (icon, r) in panel.status_buttons() {
+        eprintln!("rm1-llm: button {icon:?} at {} {}", r.x + r.w / 2, panel.rect.y + r.y + r.h / 2);
+    }
+
+    let (tx, rx) = mpsc::channel();
+    spawn_reader(touch_dev.try_clone().map_err(|e| e.to_string())?, tx.clone(), Some(map));
+    spawn_reader(keys_dev.try_clone().map_err(|e| e.to_string())?, tx.clone(), None);
+    install_signals();
+
+    let settings = Settings {
+        corner_px: cfg.input.corner_px,
+        hold_s: cfg.input.hold_s,
+        refresh_interval: Duration::from_millis(cfg.ui.refresh_interval_ms),
+        panel_timeout: Duration::from_secs(cfg.ui.panel_timeout_s),
+        read_wpm: cfg.ui.auto_scroll_wpm,
+        scroll_lines: cfg.ui.scroll_lines,
+    };
+    let platform = RealPlatform { cfg, tx, touch: touch_dev, keys: keys_dev, pen: pen_dev, cancels: HashMap::new() };
+    let mut app = App::new(fb, platform, panel, settings);
+    let mut was_active = false;
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        let msg = rx.recv_timeout(Duration::from_millis(100));
+        let now = Instant::now();
+        match msg {
+            Ok(Msg::Touch(c)) => app.on_touch(now, c),
+            Ok(Msg::Key(code, down)) => app.on_key(now, code, down),
+            Ok(Msg::Llm(id, ev)) => app.on_llm(now, id, ev),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        app.on_tick(now);
+        if app.is_active() != was_active {
+            was_active = app.is_active();
+            eprintln!("rm1-llm: panel {}", if was_active { "opened" } else { "closed" });
+        }
+    }
+    app.dismiss();
+    eprintln!("rm1-llm: exiting");
+    Ok(())
+}

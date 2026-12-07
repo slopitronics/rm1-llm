@@ -1,0 +1,3 @@
+{"source": "../fb/page_circle.raw.gz",
+ "expect_any": ["semaphore", "Semaphore", "concurren", "rate limit", "retr"],
+ "note": "Circle covers Listing 2.9 (asyncio.Semaphore + litellm acompletion with num_retries)."}

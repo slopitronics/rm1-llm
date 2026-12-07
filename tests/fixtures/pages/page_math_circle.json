@@ -1,0 +1,10 @@
+{
+ "source": "page_plain with an ellipse drawn by script around \"[a, b] if the following\"",
+ "expect_any": [
+  "finite",
+  "∞",
+  "integral",
+  "integrab"
+ ],
+ "note": "A mark without handwriting: should explain the marked part (square integrable on [a, b]). Mentioning the page's context (Fourier, SVD) is fine."
+}

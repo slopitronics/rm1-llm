@@ -1,0 +1,3 @@
+NotoSans.ttf: copy of /usr/share/fonts/ttf/noto/NotoSans-VariableFont_wdth,wght.ttf from the reMarkable 1 (fw 3.28).
+Noto Sans, Copyright The Noto Project Authors, licensed under the SIL Open Font License 1.1 (OFL-1.1.txt).
+Used only by host tests of the panel renderer; the app loads the font from the tablet at runtime.

@@ -1,0 +1,41 @@
+# rm1-llm config. Copy to /home/root/rm1-llm/config.toml on the tablet.
+# Every key is optional; defaults are shown. Unknown keys are an error (catches typos).
+
+endpoint = "http://192.168.1.5:8000/v1"   # OpenAI-compatible API base URL
+model = "nemotron-super-vl"                # vLLM --served-model-name ("nemotron-omni" for the smaller, faster model)
+# api_key = ""                             # sent as "Authorization: Bearer ..." if set
+# system_prompt = "..."                    # see src/config.rs for the default
+# user_prompt = "Help me understand this. Be concise."
+max_tokens = 2048
+temperature = 0.2
+
+[timeouts]
+connect_s = 3.0        # TCP connect
+first_token_s = 60.0   # until the first byte of the response
+stall_s = 30.0         # max gap between bytes while streaming
+
+# Merged into the request body as-is. Nemotron: thinking on (careful, ~8 s) or off (~3 s).
+[request.extra]
+chat_template_kwargs = { enable_thinking = true }
+
+[ui]
+font_path = "/usr/share/fonts/ttf/noto/NotoSans-VariableFont_wdth,wght.ttf"
+fallback_font_path = "/home/root/rm1-llm/fonts/NotoSansMath-Regular.ttf"  # maths symbols
+font_size = 48.0       # 32 too small, 64 too big (manual check, 2026-12-06)
+margin_px = 40
+refresh_interval_ms = 300
+panel_timeout_s = 600
+auto_scroll_wpm = 220.0   # long answers scroll at this reading pace; 0 = off (page with buttons)
+scroll_lines = 3          # lines per scroll step
+
+[input]
+corner_px = 340        # hot-corner box size, top-left and bottom-right
+hold_s = 3.0           # two-thumb hold time
+grab_pen = true
+touch_name = "cyttsp5_mt"
+buttons_name = "gpio-keys"
+pen_name = "Wacom I2C Digitizer"
+
+[captures]
+keep = 0               # keep the last N captured PNGs for debugging
+dir = "/home/root/rm1-llm/captures"

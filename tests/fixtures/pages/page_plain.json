@@ -1,0 +1,4 @@
+{"source": "tablet capture 2026-12-06 (book page, top half only; bottom half blank because the panel covered it)",
+ "expect_any": ["orthogonal"],
+ "expect_none": ["1.2x", "zoom", "circled", "button"],
+ "note": "Nothing marked. Should explain the page (orthogonal function families, Fourier, square integrable), not the xochitl UI (top-left button, '1.2x' zoom label), which prompt v1 did."}
