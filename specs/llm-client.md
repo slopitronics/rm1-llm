@@ -26,9 +26,6 @@ Talks to any OpenAI-compatible `/v1/chat/completions` endpoint. Default target: 
   `system` (+ `follow_up_prompt`), `user` [text, page], `assistant` (answer, text only),
   earlier follow-ups as `user` text, … and last the new `user` turn [text, page view?,
   handwritten question?]. Every image is a 4-bit grey PNG; at most three per request.
-- **LLM-1c [M]** Lookups (`specs/wikipedia.md`, C4): with `[wikipedia] url` set, the body also
-  has `tools` and `tool_choice: auto`. A reply that ends in tool calls is answered by sending the
-  request again, adding the assistant's `tool_calls` and a `tool` message for each.
 - **LLM-2 [U]** URL is `<config.endpoint>` + `/chat/completions`, with no double slash if the endpoint ends in `/`.
 - **LLM-3 [U]** If `config.api_key` is set, send `Authorization: Bearer <key>`; otherwise send no auth header.
 - **LLM-4 [M]** The mock server receives a request whose image decodes to a 4-bit grey PNG of the expected size and whose prompts match config.

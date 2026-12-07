@@ -13,9 +13,6 @@ set -euo pipefail
 KIWIX_DIR=${KIWIX_DIR:-/mnt/model-cache/wikipedia-kiwix}
 ZIM=${ZIM:-wikipedia_en_all_maxi_2026-08}
 TOOLS_VERSION=${TOOLS_VERSION:-3.8.2}
-# Where the .zim comes from. The checksum always comes from download.kiwix.org itself. Mirrors
-# differ a lot in speed: list them with `curl -sL <zim url>.meta4` and time a few (README).
-MIRROR=${MIRROR:-https://download.kiwix.org/zim/wikipedia}
 OPT=$HOME/.local/opt
 TOOLS=$OPT/kiwix-tools_linux-x86_64-$TOOLS_VERSION
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -38,7 +35,7 @@ if [ ! -x "$TOOLS/kiwix-serve" ]; then
     [ "$want" = "$got" ] || { echo "kiwix-tools checksum mismatch ($got, want $want)"; rm -f "$OPT/$T"; exit 1; }
     tar xzf "$OPT/$T" -C "$OPT" && rm -f "$OPT/$T"
 fi
-"$TOOLS/kiwix-serve" --version | sed -n 1p   # not head: it closes the pipe early, which pipefail turns into an exit
+"$TOOLS/kiwix-serve" --version | head -n 1
 
 # 2. The ZIM file, resumable, then checked against Kiwix's SHA-256.
 mkdir -p "$KIWIX_DIR"
@@ -48,7 +45,7 @@ if [ -f "$F.verified" ]; then
     echo "$F already downloaded and verified"
 else
     curl -fsSL -o "$F.sha256" "https://download.kiwix.org/zim/wikipedia/$F.sha256"
-    until curl -L --fail -C - --retry 20 --retry-delay 10 -o "$F" "$MIRROR/$F"; do
+    until curl -L --fail -C - --retry 20 --retry-delay 10 -o "$F" "https://download.kiwix.org/zim/wikipedia/$F"; do
         echo "$(date) download interrupted, retrying in 60 s"; sleep 60
     done
     echo "$(date) checking SHA-256 (takes a few minutes)..."

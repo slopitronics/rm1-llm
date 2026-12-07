@@ -155,29 +155,6 @@ over 10,000 of them.
   most recently modified `.metadata`. (`.content` also lists page IDs, which could key notebook
   pages robustly if pages get inserted; PDFs and EPUBs use the index.) If the document can't be identified, the
   conversation works as usual but isn't saved, and the status line says `not saved`.
-  - **Bug found 2026-12-07:** opening a document does *not* rewrite its `.metadata`; closing does.
-    So after closing document A and opening B without turning a page, A's file is the newest, and
-    the app keyed B's questions to A. Seen on the tablet: 8 questions on "Concurrent Programming"
-    p.49 were saved as page 1 of a paper closed just before. After a close and reopen, B's file was
-    written and the app correctly saw p.49, with nothing saved there: "the conversation went away".
-    The saved data was moved to the right page by hand; backups are in
-    `/home/root/rm1-llm/conversations-backup-2026-12-07/`.
-  - **Fix (CV-15b, built 2026-12-07; `rm1-llm page` shows what the app sees):**
-    - Which document is open: xochitl's journal (`journalctl -b -u xochitl -o cat`, 0.1 s on the
-      tablet). It is the last `EntityOpen::open: EntityId{X}` not followed by
-      `worker on X now exiting`; if it was followed by one, no document is open.
-    - The page: X's `lastOpenedPage`. xochitl opens a document on that page and rewrites it on page
-      turns (to re-check on the device, with injected turns).
-    - Cross-check: the first `loaded pageId` after the open is the page it opened on (its index in
-      X's `.content` `cPages.pages`).
-    - Page loads alone can't track turns: each turn logs the page that became a neighbour, nothing
-      at the first or last page, and nothing for pages already loaded.
-    - Fall back to the `.metadata` method if the journal can't be read.
-  - **Device check (2026-12-07):** in an 8-page notebook (older `.content` format, a `pages`
-    list), injected right/left button turns rewrote `.metadata` (`lastOpenedPage`) within 3 s
-    each time, and `rm1-llm page` followed: 1 → 2 → 3 → 4 → 3. Opening that notebook logged no
-    `loaded pageId` line (xochitl logs some pages only), so the first page came from
-    `lastOpenedPage`, written when it was last closed: the page it reopens on.
 - **CV-16** Trigger on a page that has a saved conversation: the new question (the fresh screen
   with your new marks) is added to it, status `Q3 · 2 earlier · thinking…`; ← pages back through
   the earlier answers. The earlier turns go to the model as text only (a first question as "You

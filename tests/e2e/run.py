@@ -219,9 +219,8 @@ class Session:
         sh(self.host, f"cd {REMOTE} && (nohup ./rm1-llm --config e2e.toml run > /tmp/rm1-e2e.log 2>&1 &) ; sleep 1; pidof rm1-llm")
 
     def stop_daemon(self):
-        # Peak memory of the test daemon (APP-11), added to the returned log. Read separately:
-        # the daemon writes its log file at its own offset and would overwrite an appended line.
-        hwm = sh(self.host, "for p in $(pidof rm1-llm); do grep VmHWM /proc/$p/status; done", check=False)
+        # Peak memory of the test daemon (APP-11), into its log, before stopping it.
+        sh(self.host, "for p in $(pidof rm1-llm); do grep VmHWM /proc/$p/status >> /tmp/rm1-e2e.log; done", check=False)
         sh(self.host, "killall rm1-llm 2>/dev/null; sleep 1; true", check=False)
         return sh(self.host, "cat /tmp/rm1-e2e.log; rm -f /tmp/rm1-e2e.log", check=False) + hwm
 

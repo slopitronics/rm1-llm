@@ -45,7 +45,6 @@ Plan, requirements (with IDs like `CAP-3`) and test strategy live in `specs/` �
 5. **Dismiss:** tap, home or power (on release), or 10 min idle → write back the saved pixels under the panel → full refresh → release grabs. Right/left buttons page through long answers.
 6. **Errors:** unreachable endpoint / timeout → one-line message in the panel. Never hang the UI: separate connect timeout (short) from read/stream timeout (longer, reasoning models are slow).
 7. **Follow-ups** (`specs/conversation.md`): pan/zoom the page view in the top half, highlight with the pen, ✎ opens a writing area, the handwriting (and the view, if marked) is sent as the next turn. Touch is ignored while the pen is near; the pen presses buttons.
-8. **Lookups** (`specs/wikipedia.md`, C4): with `[wikipedia] url` set, the model may call `search_wikipedia`/`open_article`. The tablet runs them against kiwix-serve on 192.168.1.25:8090 and re-sends the request; the answer ends with a `Wikipedia: …` sources line. On demand (C6): the W button opens the writing area; the model reads the handwritten words, and the results and articles (pictures inline) are read in the maximised panel.
 
 ## Stack
 

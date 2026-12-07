@@ -15,7 +15,4 @@ pub mod gesture;
 pub mod viewer;
 pub mod ink;
 pub mod store;
-pub mod wiki;
-pub mod drawing;
-pub mod reader;
 pub mod device;

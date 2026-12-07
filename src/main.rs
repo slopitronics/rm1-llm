@@ -213,7 +213,7 @@ fn cmd_ask(cfg: Config, args: &[String]) -> Res {
     let mut first: Option<Duration> = None;
     let mut thinking = false;
     let mut result = Ok(());
-    llm::run(&cfg, &llm::Request::first(&cfg.first_question(), Image::Png(png)), &Cancel::new(), &mut |ev| match ev {
+    llm::run(&cfg, &llm::Request::first(&cfg.user_prompt, Image::Png(png)), &Cancel::new(), &mut |ev| match ev {
         LlmEvent::Thinking => {
             if !thinking {
                 eprintln!("[thinking… {:?}]", t0.elapsed());
@@ -405,28 +405,6 @@ impl Platform for RealPlatform {
         }
     }
 
-    /// C6: Wikipedia work in its own thread (plain HTTP to kiwix-serve, then image decoding).
-    fn wiki(&mut self, id: u64, job: rm1_llm::reader::Job) {
-        use rm1_llm::reader::{Job, Outcome};
-        let cfg = self.cfg.wikipedia.clone();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let Some(mut w) = rm1_llm::wiki::Wiki::new(&cfg) else {
-                let _ = tx.send(Msg::Wiki(id, Outcome::Failed("Wikipedia isn't set up ([wikipedia] url)".into())));
-                return;
-            };
-            let cancel = Cancel::new();
-            let out = match &job {
-                Job::Find(q) => w.find(q, 8, &cancel).map(Outcome::Hits),
-                Job::Read { path, title } => w.read(path, title, cfg.read_chars, cfg.read_images, &cancel).map(Outcome::Article),
-            };
-            let out = out.unwrap_or_else(|e| Outcome::Failed(format!("Wikipedia: {e}")));
-            eprintln!("[{id}] Wikipedia {job:?} in {:?}", t0.elapsed());
-            let _ = tx.send(Msg::Wiki(id, out));
-        });
-    }
-
     fn start_request(&mut self, id: u64, req: llm::Request) {
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
@@ -471,21 +449,12 @@ impl Platform for RealPlatform {
             return None;
         }
         let t0 = Instant::now();
-        // CV-15b: xochitl's journal says which document is open (0.1 s on the tablet).
-        let journal = xochitl_journal();
-        let key = store::current_page_from(std::path::Path::new(&self.cfg.conversations.xochitl_dir), &journal);
+        let key = store::current_page(std::path::Path::new(&self.cfg.conversations.xochitl_dir));
         match &key {
             Some(k) => eprintln!("rm1-llm: page {} of {} ({}) in {:?}", k.page + 1, k.doc, k.name, t0.elapsed()),
-            None => eprintln!("rm1-llm: no open document ({:?}): not saving", store::journal_doc(&journal)),
+            None => eprintln!("rm1-llm: open document not found: not saving"),
         }
         key
-    }
-
-    fn load_image(&mut self, key: &store::PageKey, name: &str) -> Option<Vec<u8>> {
-        if name.contains('/') || self.cfg.conversations.dir.is_empty() {
-            return None;
-        }
-        std::fs::read(store::page_dir(std::path::Path::new(&self.cfg.conversations.dir), key).join(name)).ok()
     }
 
     fn load_conversation(&mut self, key: &store::PageKey) -> Option<store::Conversation> {
@@ -611,7 +580,7 @@ fn run(cfg: Config) -> Res {
     };
     eprintln!("rm1-llm: screen {w}x{h}, touch range {}x{}, endpoint {:?}", map.x_max, map.y_max, cfg.endpoint);
     // For the e2e harness, which taps the buttons.
-    for (icon, r) in panel.status_buttons(&rm1_llm::panel::View { pen: true, question: true, ask: true, trash: true, max: Some(false), ..Default::default() }).into_iter().chain(panel.write_buttons()) {
+    for (icon, r) in panel.status_buttons(true, true).into_iter().chain(panel.write_buttons()) {
         eprintln!("rm1-llm: button {icon:?} at {} {}", r.x + r.w / 2, panel.rect.y + r.y + r.h / 2);
     }
     let ia = panel.ink_area();
@@ -640,9 +609,8 @@ fn run(cfg: Config) -> Res {
         panel_timeout: Duration::from_secs(cfg.ui.panel_timeout_s),
         read_wpm: cfg.ui.auto_scroll_wpm,
         scroll_lines: cfg.ui.scroll_lines,
-        user_prompt: cfg.first_question(),
+        user_prompt: cfg.user_prompt.clone(),
         model: cfg.model.clone(),
-        wiki: !cfg.wikipedia.url.is_empty(),
     };
     let platform = RealPlatform { cfg, tx, touch: touch_dev, keys: keys_dev, pen: pen_dev, cancels: HashMap::new() };
     let mut app = App::new(fb, platform, panel, settings);

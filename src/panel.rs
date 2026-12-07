@@ -51,20 +51,6 @@ pub struct View {
     pub writing: bool,
     /// CV-17: show the [🗑] button (this page has saved questions).
     pub trash: bool,
-    /// CV-19: show the [↻] button (the visit only opened the saved answers).
-    pub ask: bool,
-    /// C8: show the [?] button (the shown answer's question has saved images).
-    pub question: bool,
-    /// C7: the maximise button: None = not shown, Some(false) = maximise, Some(true) = restore.
-    pub max: Option<bool>,
-    /// C7: a drawing above the text (maximised panel only).
-    pub drawing: Option<std::sync::Arc<Drawing>>,
-    /// C6: pictures between the lines: (line index on this page, picture).
-    pub figures: Vec<(usize, std::sync::Arc<Drawing>)>,
-    /// C6: show the [W] button (look something up in Wikipedia).
-    pub wiki: bool,
-    /// C6: reading Wikipedia: only close and back are offered.
-    pub reading: bool,
 }
 
 impl Panel {
@@ -260,23 +246,10 @@ impl Panel {
             }
             baseline += lh;
         }
-        for (i, d) in &view.figures {
-            // Centred, from the top of its first line.
-            let y0 = (first - ascent + *i as f32 * lh).max(0.0) as usize + 4;
-            let x0 = (w.saturating_sub(d.w as usize)) / 2;
-            for y in 0..d.h as usize {
-                let yy = y0 + y;
-                if yy >= h - BORDER as usize {
-                    break;
-                }
-                let row = &d.grey[y * d.w as usize..(y + 1) * d.w as usize];
-                img[yy * w + x0..yy * w + x0 + row.len().min(w - x0)].copy_from_slice(&row[..row.len().min(w - x0)]);
-            }
-        }
         if view.writing {
             self.draw_writing(&mut img, w, h);
         }
-        for (icon, r) in self.status_buttons(view) {
+        for (icon, r) in self.status_buttons(view.pen, view.trash) {
             draw_icon(&mut img, w, r, icon, false);
         }
         img
@@ -329,40 +302,23 @@ impl Panel {
 
     /// UI-13, CV-2, CV-6: buttons in the status row, in panel coordinates: close at the top
     /// right, hide to its left, then the pen (when `pen`), then the bin (when `trash`, CV-17).
-    /// The status line's buttons for `v`'s flags, panel coordinates: [?] at the left; from the
-    /// right: close, hide, maximise/restore, ✎, ↻, 🗑.
-    pub fn status_buttons(&self, v: &View) -> Vec<(Icon, Rect)> {
-        let (pen, question, ask, trash) = (v.pen, v.question, v.ask, v.trash);
+    pub fn status_buttons(&self, pen: bool, trash: bool) -> Vec<(Icon, Rect)> {
         let d = self.icon_size();
         let inset = self.margin.min(24) + BORDER;
         let close = Rect { x: self.rect.w - inset - d, y: inset, w: d, h: d };
         let mut out = vec![(Icon::Close, close)];
-        let max = match v.max {
-            Some(true) => Some(Icon::Restore),
-            Some(false) => Some(Icon::Max),
-            None => None,
-        };
-        let items = if v.reading {
-            vec![(Icon::Back, true)]
-        } else {
-            vec![(Icon::Hide, true), (max.unwrap_or(Icon::Max), max.is_some()), (Icon::Pen, pen), (Icon::Wiki, v.wiki), (Icon::Ask, ask), (Icon::Trash, trash)]
-        };
-        for (icon, on) in items {
+        for (icon, on) in [(Icon::Hide, true), (Icon::Pen, pen), (Icon::Trash, trash)] {
             if on {
                 let x = out.last().unwrap().1.x - d - d / 2;
                 out.push((icon, Rect { x, ..close }));
             }
-        }
-        if question {
-            // C8: at the left, before the "Q2 · …" it belongs to.
-            out.push((Icon::Question, Rect { x: inset, ..close }));
         }
         out
     }
 
     /// Close button (x, y, diameter) in panel coordinates.
     pub fn close_button(&self) -> (u32, u32, u32) {
-        let r = self.status_buttons(&View::default())[0].1;
+        let r = self.status_buttons(false, false)[0].1;
         (r.x, r.y, r.w)
     }
 
@@ -409,17 +365,6 @@ pub enum Icon {
     Pen,
     /// Circled bin: delete this page's saved questions (CV-17).
     Trash,
-    /// Circled arrow (↻): ask about the page again (CV-19).
-    Ask,
-    /// Circled question mark: show the question that was asked (C8).
-    Question,
-    /// Corners pointing out / in: the panel takes the whole screen, or goes back (C7).
-    Max,
-    Restore,
-    /// A W: look something up in Wikipedia (C6).
-    Wiki,
-    /// An arrow pointing left: back (C6).
-    Back,
     /// Text buttons of the writing sub-panel.
     Clear,
     Cancel,
@@ -459,57 +404,6 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
             ((-0.7, -0.45), (-0.5, 1.1)),
             ((0.7, -0.45), (0.5, 1.1)),
             ((-0.5, 1.1), (0.5, 1.1)),
-        ],
-        // An arc almost all the way round, arrowhead at its end pointing on.
-        Icon::Ask => &[
-            ((0.64, -0.64), (0.0, -0.9)),
-            ((0.0, -0.9), (-0.64, -0.64)),
-            ((-0.64, -0.64), (-0.9, 0.0)),
-            ((-0.9, 0.0), (-0.64, 0.64)),
-            ((-0.64, 0.64), (0.0, 0.9)),
-            ((0.0, 0.9), (0.64, 0.64)),
-            ((0.64, 0.64), (0.9, 0.0)),
-            ((0.9, 0.0), (0.9, -0.15)),
-            ((0.9, -0.35), (0.5, 0.05)),
-            ((0.9, -0.35), (1.3, 0.05)),
-        ],
-        // A hook over a stem, and a dot.
-        Icon::Question => &[
-            ((-0.6, -0.5), (-0.4, -0.9)),
-            ((-0.4, -0.9), (0.0, -1.05)),
-            ((0.0, -1.05), (0.4, -0.9)),
-            ((0.4, -0.9), (0.6, -0.5)),
-            ((0.6, -0.5), (0.4, -0.15)),
-            ((0.4, -0.15), (0.0, 0.1)),
-            ((0.0, 0.1), (0.0, 0.45)),
-            ((0.0, 0.95), (0.0, 1.0)),
-        ],
-        Icon::Wiki => &[
-            ((-1.0, -0.7), (-0.55, 0.8)),
-            ((-0.55, 0.8), (0.0, -0.4)),
-            ((0.0, -0.4), (0.55, 0.8)),
-            ((0.55, 0.8), (1.0, -0.7)),
-        ],
-        Icon::Back => &[((-0.9, 0.0), (0.9, 0.0)), ((-0.9, 0.0), (-0.3, -0.6)), ((-0.9, 0.0), (-0.3, 0.6))],
-        Icon::Max => &[
-            ((-0.9, -0.9), (-0.3, -0.9)),
-            ((-0.9, -0.9), (-0.9, -0.3)),
-            ((0.9, -0.9), (0.3, -0.9)),
-            ((0.9, -0.9), (0.9, -0.3)),
-            ((-0.9, 0.9), (-0.3, 0.9)),
-            ((-0.9, 0.9), (-0.9, 0.3)),
-            ((0.9, 0.9), (0.3, 0.9)),
-            ((0.9, 0.9), (0.9, 0.3)),
-        ],
-        Icon::Restore => &[
-            ((-0.3, -0.3), (-0.9, -0.3)),
-            ((-0.3, -0.3), (-0.3, -0.9)),
-            ((0.3, -0.3), (0.9, -0.3)),
-            ((0.3, -0.3), (0.3, -0.9)),
-            ((-0.3, 0.3), (-0.9, 0.3)),
-            ((-0.3, 0.3), (-0.3, 0.9)),
-            ((0.3, 0.3), (0.9, 0.3)),
-            ((0.3, 0.3), (0.3, 0.9)),
         ],
         Icon::Clear | Icon::Cancel | Icon::Send => &[],
     };
@@ -645,21 +539,11 @@ mod tests {
         assert_eq!(row_dark(ia.y + 10), 0, "no answer text under the ink area");
         assert!(row_dark(wa.y) > 1000, "rule above the sub-panel");
         // Pen button only when asked for.
-        let b = |pen, question, ask, trash, max| p.status_buttons(&View { pen, question, ask, trash, max, ..View::default() });
-        assert_eq!(b(false, false, false, false, None).len(), 2);
-        assert_eq!(b(true, false, false, false, None)[2].0, Icon::Pen);
-        let all = b(true, false, false, true, None);
+        assert_eq!(p.status_buttons(false, false).len(), 2);
+        assert_eq!(p.status_buttons(true, false)[2].0, Icon::Pen);
+        let all = p.status_buttons(true, true);
         assert_eq!(all.iter().map(|b| b.0).collect::<Vec<_>>(), [Icon::Close, Icon::Hide, Icon::Pen, Icon::Trash]);
         assert!(all[3].1.x > 900, "status row keeps room for text: {:?}", all[3].1);
-        // C8: [?] at the left, the status text after it; the rest still leave room for
-        // "Q12 · your question".
-        let all = b(true, true, true, true, Some(false));
-        assert_eq!(all.iter().map(|b| b.0).collect::<Vec<_>>(), [Icon::Close, Icon::Hide, Icon::Max, Icon::Pen, Icon::Ask, Icon::Trash, Icon::Question]);
-        let q = all[6].1;
-        assert!(q.x < 40 && q.y == all[0].1.y, "{q:?}");
-        let text_left = (p.margin.min(24) + BORDER + p.icon_size() * 4 / 3) as f32;
-        assert!(all[5].1.x as f32 > text_left + p.measure("Q12 · your question") + 20.0, "{:?}", all[5].1);
-        assert_eq!(b(false, false, false, false, Some(true))[2].0, Icon::Restore);
     }
 
     #[test]

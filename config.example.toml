@@ -7,7 +7,7 @@ model = "nemotron-super-vl"                # vLLM --served-model-name ("nemotron
 # system_prompt = "..."                    # see src/config.rs for the default
 # user_prompt = "Help me understand this. Be concise."
 # follow_up_prompt = "..."                 # added for handwritten follow-ups; see src/config.rs
-max_tokens = 4096
+max_tokens = 2048
 temperature = 0.2
 
 [timeouts]
@@ -44,20 +44,3 @@ dir = "/home/root/rm1-llm/captures"
 [conversations]       # saved questions and answers per document page (specs/conversation.md CV-14)
 dir = "/home/root/rm1-llm/conversations"   # "" turns saving off
 xochitl_dir = "/home/root/.local/share/remarkable/xochitl"   # read only: finds the open document and page
-
-[wikipedia]           # C4: the model may look things up in a local Wikipedia (specs/wikipedia.md)
-url = ""              # kiwix-serve, e.g. "http://192.168.1.25:8090" (tools/kiwix/); "" = no lookups
-book = ""             # .zim name without .zim; "" = the server's first book
-max_lookups = 2       # tool calls per answer
-article_chars = 4000  # how much of an article the model reads
-timeout_s = 10.0
-stall_s = 120.0       # quiet spell allowed while lookups are offered (specs/llm-client.md LLM-13a)
-read_chars = 60000    # C6: reading an article on the tablet: at most this much text
-read_images = 12      # C6: … and this many pictures
-# prompt = "..."      # added to the system prompt when url is set; default in src/config.rs
-
-[drawing]             # C7: the model may add one SVG drawing to an answer (specs/drawings.md)
-enabled = true
-max_tokens = 8192     # token cap while drawings are on (used if higher than max_tokens above)
-# ask = "Draw it if a picture helps."   # added to the first question
-# prompt = "..."      # added to the system prompt; default in src/config.rs

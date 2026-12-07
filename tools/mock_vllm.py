@@ -71,35 +71,17 @@ def validate(body: dict):
         assert isinstance(body.get("model"), str) and body["model"], "model missing"
         msgs = body["messages"]
         assert msgs[0]["role"] == "system", "first message must be system"
-        # C4: an assistant turn with tool_calls is followed by one tool message per call.
-        roles = []
-        for i, m in enumerate(msgs[1:], 1):
-            if m["role"] == "tool":
-                prev = next(p for p in reversed(msgs[:i]) if p["role"] != "tool")
-                ids = [c["id"] for c in prev.get("tool_calls") or []]
-                assert m.get("tool_call_id") in ids, f"tool result {m.get('tool_call_id')} answers no call"
-                assert isinstance(m["content"], str), "tool content must be text"
-                continue
-            if m.get("tool_calls"):
-                assert msgs[i + 1:] and msgs[i + 1]["role"] == "tool", "tool calls without results"
-                continue  # part of the assistant's turn, which goes on after the results
-            roles.append(m["role"])
+        roles = [m["role"] for m in msgs[1:]]
         want = ["user" if i % 2 == 0 else "assistant" for i in range(len(roles))]
-        assert roles == want, f"roles {roles}: want user/assistant turns"
-        assert msgs[-1]["role"] in ("user", "tool"), "must end with user or tool"
+        assert roles == want and roles[-1] == "user", f"roles {roles}: want user/assistant turns ending with user"
         user = msgs[1]
         texts = [p for p in user["content"] if p["type"] == "text"]
         assert texts and texts[0]["text"], "user text missing"
         pngs = []
         prefix = "data:image/png;base64,"
         for m in msgs[1:]:
-            if m["role"] == "tool":
-                continue
             if m["role"] == "assistant":
-                assert isinstance(m["content"], str) or (m["content"] is None and m.get("tool_calls")), \
-                    "assistant content must be text"
-                for c in m.get("tool_calls") or []:
-                    json.loads(c["function"]["arguments"])
+                assert isinstance(m["content"], str), "assistant content must be text"
                 continue
             for p in m["content"]:
                 if p["type"] != "image_url":

@@ -47,32 +47,6 @@ where their NEW marks are drawn in grey; black ink on that image is from earlier
 with an image of their handwritten question. Start your answer with one line \
 'Q: <their question as you read it, naming what the grey mark covers>', then answer.";
 
-/// C7 (specs/drawings.md DRAW-2): added to the system prompt when drawings are on.
-pub const DEFAULT_DRAWING_PROMPT: &str = "Drawings: besides plain text, the reader's screen can \
-show ONE drawing with your answer, and readers understand much faster from a good picture. So draw \
-whenever the subject has a shape you can show: parts that connect or interact, a process or \
-algorithm step by step, events over time, a function and its graph, an area, a geometric figure. \
-Write it as SVG, from <svg to </svg>, after the Marked/Q line if there is one and before your \
-text, which should refer to it. Rules:
-- viewBox=\"0 0 1300 800\" and use all of it; white background; black and greys only (e-ink, no colour);
-- lines at least 3 wide; text at least 30 high, sans-serif; make every box wide enough for its label;
-- arrows: define <marker id=\"arrow\"> holding a filled triangle <path> and put \
-marker-end=\"url(#arrow)\" on the lines;
-- graphs: compute the points and draw a <polyline>; label the axes;
-- simple and correct beats detailed; no images, no scripts, no external fonts.
-Don't draw for a person, a date or a short fact.";
-
-/// C7: added to the question (the user prompt and follow-ups) when drawings are on: the system
-/// prompt alone made Super VL draw on 1 of 4 test pages, this on 2 (2026-12-07).
-pub const DEFAULT_DRAWING_ASK: &str = "Draw it if a picture helps.";
-
-/// C4 (specs/wikipedia.md WIKI-2): added to the system prompt when lookups are on. Tried on Super
-/// VL with fixture pages (`tools/spike_tools.py`, 2026-12-06): it looked up only the "who?" page.
-pub const DEFAULT_WIKIPEDIA_PROMPT: &str = "You can look things up in an offline copy of Wikipedia \
-with the tools search_wikipedia and open_article. Use them when you are not sure of a fact you need \
-(who someone is, dates, names, details of a result) and the page doesn't say; don't use them for what \
-the page itself explains or for well-known basics. At most two lookups, then answer.";
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -93,99 +67,6 @@ pub struct Config {
     pub input: Input,
     pub captures: Captures,
     pub conversations: Conversations,
-    pub wikipedia: Wikipedia,
-    pub drawing: DrawingCfg,
-}
-
-/// C7 (specs/drawings.md): the model may add one SVG drawing to an answer.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct DrawingCfg {
-    pub enabled: bool,
-    /// Added to the system prompt.
-    pub prompt: String,
-    /// Added to the first question (after `user_prompt`).
-    pub ask: String,
-    /// The token cap while drawings are on (if higher than `max_tokens`): thinking, the SVG and
-    /// the text took 5,400–6,400 tokens on a page with a drawing (Super VL, 2026-12-07).
-    pub max_tokens: u32,
-}
-
-impl Default for DrawingCfg {
-    fn default() -> Self {
-        DrawingCfg { enabled: true, prompt: DEFAULT_DRAWING_PROMPT.into(), ask: DEFAULT_DRAWING_ASK.into(), max_tokens: 8192 }
-    }
-}
-
-/// C6 (WIKI-10): the system prompt for reading handwritten search words. Super VL, thinking off:
-/// 0.7–1.2 s, read correctly on 4 of the user's notes (2026-12-07).
-pub const READ_WORDS_PROMPT: &str = "The image is handwriting: words someone wants to look up in \
-Wikipedia. Reply with only those words, as search terms (fix obvious spelling), nothing else. If it \
-isn't readable, reply with a single ?.";
-
-impl Config {
-    /// C6 (WIKI-10): this config for reading search words: no tools, no drawing, no thinking.
-    pub fn for_reading_words(&self) -> Config {
-        let mut c = self.clone();
-        c.system_prompt = READ_WORDS_PROMPT.into();
-        c.follow_up_prompt.clear();
-        c.drawing.enabled = false;
-        c.wikipedia.url.clear();
-        c.max_tokens = Some(64);
-        c.temperature = Some(0.0);
-        let kw = c.request.extra.entry("chat_template_kwargs").or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        if let toml::Value::Table(t) = kw {
-            t.insert("enable_thinking".into(), toml::Value::Boolean(false));
-        }
-        c
-    }
-
-    /// The first question's text: the user prompt, plus the drawing nudge when drawings are on.
-    pub fn first_question(&self) -> String {
-        if self.drawing.enabled && !self.drawing.ask.is_empty() {
-            format!("{} {}", self.user_prompt, self.drawing.ask)
-        } else {
-            self.user_prompt.clone()
-        }
-    }
-}
-
-/// C4 (specs/wikipedia.md): a kiwix-serve on the LAN the model can look things up in.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct Wikipedia {
-    /// e.g. `http://192.168.1.25:8090`. Empty: no lookups (the model isn't offered the tools).
-    pub url: String,
-    /// The book (`.zim` file name without `.zim`). Empty: the server's first book.
-    pub book: String,
-    /// Tool calls per answer; later calls are told to answer instead.
-    pub max_lookups: u32,
-    /// How much of an article the model reads.
-    pub article_chars: usize,
-    pub timeout_s: f32,
-    /// LLM-13a: the model stream may go quiet this long while lookups are offered (vLLM holds
-    /// back text it might parse as a tool call). Never shorter than `[timeouts] stall_s`.
-    pub stall_s: f32,
-    pub prompt: String,
-    /// C6: reading an article on the tablet: how much text, and how many pictures.
-    pub read_chars: usize,
-    pub read_images: usize,
-}
-
-impl Default for Wikipedia {
-    fn default() -> Self {
-        Wikipedia {
-            url: String::new(),
-            book: String::new(),
-            max_lookups: 2,
-            article_chars: 4000,
-            timeout_s: 10.0,
-            stall_s: 120.0,
-            prompt: DEFAULT_WIKIPEDIA_PROMPT.into(),
-            read_chars: 60_000,
-            read_images: 12,
-        }
-    }
 }
 
 /// CV-14, CV-15: where conversations are saved, and where xochitl keeps its documents
@@ -264,7 +145,7 @@ impl Default for Config {
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             user_prompt: DEFAULT_USER_PROMPT.into(),
             follow_up_prompt: DEFAULT_FOLLOW_UP_PROMPT.into(),
-            max_tokens: Some(4096),
+            max_tokens: Some(2048),
             temperature: Some(0.2),
             timeouts: Timeouts::default(),
             request: Request::default(),
@@ -272,8 +153,6 @@ impl Default for Config {
             input: Input::default(),
             captures: Captures::default(),
             conversations: Conversations::default(),
-            wikipedia: Wikipedia::default(),
-            drawing: DrawingCfg::default(),
         }
     }
 }

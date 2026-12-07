@@ -5,7 +5,7 @@ use crate::capture::Geometry;
 use crate::gesture::{Gesture, Gestures};
 use crate::ink::{self, PenFrame};
 use crate::llm::{Image, LlmEvent, Message, Part, Request, Role};
-use crate::panel::{Drawing, Icon, Panel, Rect, View, changed_rows, draw_icon};
+use crate::panel::{Icon, Panel, Rect, View, changed_rows, draw_icon};
 use crate::store::{Conversation, PageKey, SavedExchange};
 use crate::text;
 use crate::touch::{Contact, CornerConfig, CornerEvent, HotCorners};
@@ -47,10 +47,6 @@ pub trait Platform {
     fn save_conversation(&mut self, key: &PageKey, conv: Conversation, images: Vec<(String, Image)>);
     /// CV-17.
     fn clear_conversation(&mut self, key: &PageKey);
-    /// CV-19: a saved image (PNG) of this page's conversation.
-    fn load_image(&mut self, key: &PageKey, name: &str) -> Option<Vec<u8>>;
-    /// C6: search or read Wikipedia; the outcome comes back through `App::on_wiki`.
-    fn wiki(&mut self, id: u64, job: crate::reader::Job);
     /// Wall clock, Unix seconds (saved with each answer).
     fn now_unix(&self) -> u64;
     /// MemAvailable in kB, if known.
@@ -70,8 +66,6 @@ pub struct Settings {
     pub user_prompt: String,
     /// Saved with each answer.
     pub model: String,
-    /// C6: a Wikipedia server is configured (offer [W]).
-    pub wiki: bool,
 }
 
 /// CV-4: page-view redraws while a finger moves, at most this often.
@@ -80,8 +74,6 @@ const VIEW_INTERVAL: Duration = Duration::from_millis(250);
 const INK_INTERVAL: Duration = Duration::from_millis(40);
 /// CV-8: touch stays ignored this long after the pen leaves (palms lift up to ~0.8 s later).
 const PALM_AFTER: Duration = Duration::from_millis(1000);
-/// IN-5c: a pen in range that has sent nothing for this long is lying still, not in a hand.
-const PEN_STILL: Duration = Duration::from_secs(2);
 /// CV-8: contacts at least this big (ABS_MT_TOUCH_MAJOR) are palms; fingers are 4–14.
 const PALM_MAJOR: i32 = 20;
 /// Pen ink (question) and highlight (page view) widths and greys (CV-6, CV-10b).
@@ -98,114 +90,11 @@ pub const FOLLOW_UP_BOTH: &str = "The first image is the part of the page I'm lo
 pub const FOLLOW_UP_INK: &str = "My follow-up question is handwritten in this image.";
 pub const FOLLOW_UP_MARKS: &str = "The image is the part of the page I'm looking at, with my new marks in grey. Explain what I marked.";
 /// CV-16: added to the first question when the page has saved questions from earlier.
-/// The handwritten question: just the writing, with a margin, black on white (clipped to the
-/// writing area `ir`).
-fn ink_image(strokes: &[Vec<(f32, f32)>], ir: Rect, w: u32, h: u32) -> Option<Image> {
-    ink::strokes_bbox(strokes, INK_PAD, w, h).map(|(x, y, bw, bh)| {
-        let r = Rect { x, y, w: bw, h: bh };
-        let r = Rect { x: r.x.max(ir.x), y: r.y.max(ir.y), ..r };
-        let r = Rect { w: r.w.min(ir.x + ir.w - r.x), h: r.h.min(ir.y + ir.h - r.y), ..r };
-        let mut img = vec![255u8; r.area()];
-        for s in strokes {
-            ink::draw_stroke(&mut img, r.w, s, (r.x as f32, r.y as f32), INK_W, 0);
-        }
-        Image::Gray(img, r.w, r.h)
-    })
-}
-
-/// C8: one image of a question, grey 0..=255; `writing` = the handwriting (else the picture).
-struct QImage {
-    writing: bool,
-    w: u32,
-    h: u32,
-    grey: Vec<u8>,
-}
-
-/// C8: a saved 4-bit PNG as grey 0..=255.
-fn decode_grey(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let (w, h, g) = crate::capture::decode_png_g4(png).ok()?;
-    Some((w, h, g.into_iter().map(|v| v * 17).collect()))
-}
-
-/// C8: the question as it was asked, for the page view (`w × h`): the picture (the marked view,
-/// or the page for a first question) fitted above, the handwriting below it (at most its own
-/// size and 40 % of the height), each in a thin grey frame.
-fn question_picture(w: u32, h: u32, imgs: &[QImage]) -> Vec<u8> {
-    const M: u32 = 24;
-    let mut out = vec![255u8; (w * h) as usize];
-    let pic = imgs.iter().find(|i| !i.writing).map(|i| (i.w, i.h, &i.grey));
-    let hand = imgs.iter().find(|i| i.writing).map(|i| (i.w, i.h, &i.grey));
-    let (aw, ah) = (w.saturating_sub(2 * M) as f32, h.saturating_sub(2 * M) as f32);
-    let hand_box = hand.map(|(hw, hh, _)| {
-        let cap = if pic.is_some() { ah * 0.4 } else { ah };
-        let s = (aw / hw as f32).min(cap / hh as f32).min(1.0);
-        ((hw as f32 * s) as u32, (hh as f32 * s) as u32)
-    });
-    let below = hand_box.map_or(0, |(_, bh)| bh + M);
-    if let Some((pw, ph, px)) = pic {
-        let s = (aw / pw as f32).min((ah - below as f32) / ph as f32);
-        let (dw, dh) = ((pw as f32 * s) as u32, (ph as f32 * s) as u32);
-        let (x0, y0) = ((w - dw) / 2, M + (h - 2 * M - below - dh) / 2);
-        blit_scaled(&mut out, w, (x0, y0, dw, dh), px, pw, ph);
-        frame(&mut out, w, (x0, y0, dw, dh));
-    }
-    if let (Some((hw, hh, hp)), Some((dw, dh))) = (hand, hand_box) {
-        let y0 = if pic.is_some() { h - M - dh } else { (h - dh) / 2 };
-        let x0 = (w - dw) / 2;
-        blit_scaled(&mut out, w, (x0, y0, dw, dh), hp, hw, hh);
-        frame(&mut out, w, (x0, y0, dw, dh));
-    }
-    out
-}
-
-/// Box-filtered scale of `src` (`sw × sh`) into the rectangle `(x, y, dw, dh)` of `out`.
-fn blit_scaled(out: &mut [u8], ow: u32, (x0, y0, dw, dh): (u32, u32, u32, u32), src: &[u8], sw: u32, sh: u32) {
-    if dw == 0 || dh == 0 || src.len() < (sw * sh) as usize {
-        return;
-    }
-    let (fx, fy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
-    for y in 0..dh {
-        let (sy0, sy1) = ((y as f32 * fy) as u32, (((y + 1) as f32 * fy) as u32).clamp((y as f32 * fy) as u32 + 1, sh));
-        for x in 0..dw {
-            let (sx0, sx1) = ((x as f32 * fx) as u32, (((x + 1) as f32 * fx) as u32).clamp((x as f32 * fx) as u32 + 1, sw));
-            let (mut sum, mut n) = (0u32, 0u32);
-            for sy in sy0..sy1 {
-                let row = (sy * sw) as usize;
-                for sx in sx0..sx1 {
-                    sum += src[row + sx as usize] as u32;
-                    n += 1;
-                }
-            }
-            out[((y0 + y) * ow + x0 + x) as usize] = (sum / n.max(1)) as u8;
-        }
-    }
-}
-
-/// A 2 px grey frame just outside the rectangle (clipped to the image).
-fn frame(out: &mut [u8], ow: u32, (x0, y0, w, h): (u32, u32, u32, u32)) {
-    let oh = out.len() as u32 / ow;
-    let (l, t) = (x0.saturating_sub(3), y0.saturating_sub(3));
-    let (r, b) = ((x0 + w + 2).min(ow - 1), (y0 + h + 2).min(oh - 1));
-    for y in t..=b {
-        for x in l..=r {
-            let edge = x < l + 2 || x + 2 > r || y < t + 2 || y + 2 > b;
-            if edge {
-                out[(y * ow + x) as usize] = 160;
-            }
-        }
-    }
-}
-
-/// CV-19: the page goes with the first follow-up of a visit that only reviewed saved answers.
-pub const REVIEW_PAGE: &str = "This is the page we talked about (that conversation is above), as it is now.";
 pub const RESUMED: &str = " (We talked about this page before; that conversation is above. This is the page as it is now: focus on any new marks or writing.)";
 /// APP-11: below this much free memory, don't ask (the request and page view need ~20 MB, and
 /// running out makes the kernel kill a process, possibly xochitl).
 const LOW_MEMORY_KB: u64 = 40_000;
 /// CV-17: the bin needs a second tap within this time.
-/// UI-19: a dot every this many seconds while waiting, so a long think doesn't look stuck.
-const DOT_EVERY_S: u64 = 5;
-const MAX_DOTS: usize = 24;
 const TRASH_CONFIRM: Duration = Duration::from_secs(3);
 
 /// A finished question and answer (CV-11).
@@ -261,31 +150,6 @@ struct Stroke {
     pts: Vec<(f32, f32)>,
 }
 
-/// C6: Wikipedia over the conversation (specs/wikipedia.md WIKI-10..).
-struct WikiState {
-    stage: Stage,
-    /// The request or job whose outcome is awaited (others are stale).
-    id: u64,
-    /// The model's reading of the handwriting, as it streams.
-    words: String,
-    query: String,
-    hits: Vec<crate::wiki::Hit>,
-    layout: crate::reader::Layout,
-    top: usize,
-    /// The panel was maximised before (put back on leaving).
-    was_max: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Stage {
-    Reading,
-    Searching,
-    Results,
-    Opening(String),
-    Article(String),
-    Failed(String),
-}
-
 struct Active {
     id: u64,
     answer: String,
@@ -330,18 +194,6 @@ struct Active {
     ghosts: bool,
     /// What the page view shows now (grey, view-sized), live marks included.
     view_img: Option<Vec<u8>>,
-    /// C6: the writing area is for Wikipedia search words; Wikipedia is shown over the answer.
-    wiki_writing: bool,
-    wiki: Option<WikiState>,
-    /// C7: the panel covers the whole screen; it was maximised for this answer's drawing once
-    /// (so restoring sticks); the last drawing rendered (its SVG and image).
-    max: bool,
-    auto_maxed: bool,
-    drawing: Option<(String, Arc<Drawing>)>,
-    /// C8: the page view shows the shown answer's question instead (its saved images, grey),
-    /// loaded for that answer (`viewing`).
-    show_q: bool,
-    q_imgs: Option<(Option<usize>, Vec<QImage>)>,
     // --- conversation (CV-6..12)
     exchanges: Vec<Exchange>,
     /// The current question was a follow-up; `Some(true)` if it came with marks.
@@ -537,125 +389,7 @@ impl<S: Screen, P: Platform> App<S, P> {
     /// CV-6: the pen button is offered once there's an answer to follow up on.
     fn can_ask(a: &Active) -> bool {
         // This visit's first answer must be there: follow-ups build on it.
-        a.done && !a.writing && (!a.answer.trim().is_empty() || a.exchanges.len() > a.loaded || a.review)
-    }
-
-    /// CV-19: is there an answer of this visit (asked, being asked or done)? Not when the visit
-    /// only opened the saved ones.
-    fn has_current(a: &Active) -> bool {
-        !a.review || a.exchanges.len() > a.loaded || !a.done || !a.answer.trim().is_empty()
-    }
-
-    /// The buttons' flags for the status line (the rest of the View left empty).
-    fn flags(&self, a: &Active) -> View {
-        if a.wiki.is_some() {
-            return View { reading: true, ..View::default() };
-        }
-        View {
-            pen: Self::can_ask(a),
-            question: Self::has_question(a),
-            ask: !Self::has_current(a) && !a.writing,
-            trash: Self::show_trash(a),
-            max: (!a.writing).then_some(a.max),
-            wiki: self.settings.wiki && Self::can_ask(a) && !a.writing,
-            ..View::default()
-        }
-    }
-
-    /// The answer on screen: an earlier one (CV-12) or the current one.
-    fn shown_answer(a: &Active) -> &str {
-        match a.viewing.and_then(|i| a.exchanges.get(i)) {
-            Some(ex) => &ex.answer,
-            None => &a.answer,
-        }
-    }
-
-    /// C7: maximise the panel (whole screen) or put it back over the lower half.
-    fn set_max(&mut self, on: bool) {
-        let Some(a) = self.active.as_mut() else { return };
-        if a.max == on {
-            return;
-        }
-        a.max = on;
-        self.panel.set_full(on);
-        a.shown = None;
-        a.dirty = true;
-        a.last_draw = None;
-        if !on {
-            // The page view comes back in the top half.
-            a.view_dirty = true;
-            a.last_view_draw = None;
-            a.ghosts = true;
-        }
-    }
-
-    /// C7: render the shown answer's drawing if it's complete and not rendered yet.
-    fn ensure_drawing(&mut self) {
-        let Some(a) = self.active.as_ref() else { return };
-        if !a.max {
-            return;
-        }
-        let crate::drawing::Svg::Complete(svg) = crate::drawing::split(Self::shown_answer(a)).1 else { return };
-        if a.drawing.as_ref().is_some_and(|(s, _)| *s == svg) {
-            return;
-        }
-        let t0 = Instant::now();
-        let r = self.panel.render_drawing(&svg);
-        eprintln!("rm1-llm: drawing rendered in {:?}{}", t0.elapsed(), r.as_ref().err().map_or(String::new(), |e| format!(": {e}")));
-        let d = r.unwrap_or_else(|_| {
-            let (w, h) = self.panel.drawing_size();
-            Drawing { w, h, grey: vec![255; (w * h) as usize] }
-        });
-        self.active.as_mut().unwrap().drawing = Some((svg, Arc::new(d)));
-    }
-
-    /// C8: names of the images that went with the shown answer's question.
-    fn question_names(a: &Active) -> &[String] {
-        match a.viewing {
-            Some(i) => a.exchanges.get(i).map_or(&[], |e| &e.images),
-            None => &a.cur_names,
-        }
-    }
-
-    /// C8: offer [?] when the shown answer's question has images (not while writing).
-    fn has_question(a: &Active) -> bool {
-        !a.writing && Self::has_current_or_viewing(a) && !Self::question_names(a).is_empty()
-    }
-
-    fn has_current_or_viewing(a: &Active) -> bool {
-        a.viewing.is_some() || Self::has_current(a)
-    }
-
-    /// C8: show the page view again instead of the question.
-    fn hide_question(a: &mut Active) {
-        if a.show_q {
-            a.show_q = false;
-            a.view_dirty = true;
-            a.last_view_draw = None;
-            a.dirty = true;
-        }
-    }
-
-    /// C8: the shown answer's question images, grey 0..=255: from memory if not saved yet,
-    /// else from the conversation's folder. A picture (`-view`/`-page`) first, then the writing.
-    fn question_images(&mut self) -> Vec<QImage> {
-        let a = self.active.as_ref().unwrap();
-        let names = Self::question_names(a).to_vec();
-        let mut out = Vec::new();
-        for name in names {
-            let a = self.active.as_ref().unwrap();
-            let img = match a.cur_images.iter().find(|(n, _)| *n == name).map(|(_, i)| i.clone()) {
-                Some(Image::Gray(g, w, h)) => Some((w, h, g)),
-                Some(Image::Raw(raw, g)) => Some((g.width, g.height, viewer::snapshot_gray(&raw, &g))),
-                Some(Image::Png(p)) => decode_grey(&p),
-                None => {
-                    let key = a.key.clone();
-                    key.and_then(|k| self.platform.load_image(&k, &name)).and_then(|p| decode_grey(&p))
-                }
-            };
-            out.extend(img.map(|(w, h, grey)| QImage { writing: name.ends_with("-question.png"), w, h, grey }));
-        }
-        out
+        a.done && !a.writing && (!a.answer.trim().is_empty() || a.exchanges.len() > a.loaded)
     }
 
     fn show_trash(a: &Active) -> bool {
@@ -679,7 +413,7 @@ impl<S: Screen, P: Platform> App<S, P> {
             return vec![(Icon::Close, close), (Icon::Show, show)];
         }
         let p = self.panel.rect;
-        let mut out = self.panel.status_buttons(&self.flags(a));
+        let mut out = self.panel.status_buttons(Self::can_ask(a), Self::show_trash(a));
         if a.writing {
             out.extend(self.panel.write_buttons());
         }
@@ -690,45 +424,10 @@ impl<S: Screen, P: Platform> App<S, P> {
         let Some(a) = self.active.as_mut() else { return };
         match icon {
             Icon::Close => self.dismiss(),
-            Icon::Hide => {
-                self.set_max(false);
-                self.set_hidden(true);
-            }
+            Icon::Hide => self.set_hidden(true),
             Icon::Show => self.set_hidden(false),
-            Icon::Wiki => {
-                if Self::can_ask(a) {
-                    self.set_max(false);
-                    let a = self.active.as_mut().unwrap();
-                    Self::hide_question(a);
-                    a.writing = true;
-                    a.wiki_writing = true;
-                    a.auto = false;
-                    a.ink.clear();
-                    a.dirty = true;
-                    a.last_draw = None;
-                }
-            }
-            Icon::Back => self.wiki_back(),
-            Icon::Max => self.set_max(true),
-            Icon::Restore => self.set_max(false),
-            Icon::Question => {
-                if a.show_q {
-                    Self::hide_question(a);
-                } else {
-                    a.show_q = true;
-                    a.q_imgs = None;
-                    a.view_dirty = true;
-                    a.last_view_draw = None;
-                    a.dirty = true;
-                    a.auto = false;
-                }
-            }
             Icon::Pen => {
                 if Self::can_ask(a) {
-                    // Writing needs the page view for marks.
-                    self.set_max(false);
-                    let a = self.active.as_mut().unwrap();
-                    Self::hide_question(a);
                     a.writing = true;
                     a.auto = false;
                     a.ink.clear();
@@ -745,14 +444,11 @@ impl<S: Screen, P: Platform> App<S, P> {
                 }
                 if icon == Icon::Cancel {
                     a.writing = false;
-                    a.wiki_writing = false;
                 }
                 a.dirty = true;
                 a.last_draw = None;
             }
-            Icon::Send if a.wiki_writing => self.wiki_send(),
             Icon::Send => self.send(now),
-            Icon::Ask => self.ask_page(now),
             Icon::Trash => {
                 if a.trash_armed.is_some_and(|t| now.duration_since(t) < TRASH_CONFIRM) {
                     // CV-17: the earlier visits' questions go; this visit's stay on screen (and
@@ -766,18 +462,12 @@ impl<S: Screen, P: Platform> App<S, P> {
                         ex.images.clear();
                     }
                     a.cur_names.clear();
-                    Self::hide_question(a);
                     a.loaded = 0;
                     a.on_disk = false;
                     a.viewing = None;
                     a.trash_armed = None;
                     a.notice = Some(("Saved questions deleted".into(), now + TRASH_CONFIRM));
                     a.shown = None;
-                    if a.review && a.exchanges.is_empty() {
-                        // CV-19: nothing left to review: ask about the page afresh.
-                        self.ask_page(now);
-                        return;
-                    }
                 } else {
                     a.trash_armed = Some(now);
                     a.notice = Some(("Tap the bin again to delete".into(), now + TRASH_CONFIRM));
@@ -789,65 +479,27 @@ impl<S: Screen, P: Platform> App<S, P> {
     }
 
     /// CV-11, CV-16: the conversation so far as messages, then `new` as the newest user turn.
-    /// CV-19: in a visit that opened on the saved answers, the page goes with the first follow-up.
     fn build_request(&self, a: &Active, new: Vec<Part>) -> Request {
         let mut messages = Vec::new();
         let text = |t: String| vec![Part::Text(t)];
         for ex in &a.exchanges[..a.loaded] {
             messages.push(Message { role: Role::User, parts: text(ex.earlier_question()) });
-            messages.push(Message { role: Role::Assistant, parts: text(crate::drawing::for_history(&ex.answer)) });
+            messages.push(Message { role: Role::Assistant, parts: text(ex.answer.clone()) });
         }
-        let intro = if a.review { REVIEW_PAGE.to_string() } else { self.first_prompt(a) };
-        let mut page = Some(vec![Part::Text(intro), Part::Image(Image::Raw(a.raw.clone(), a.geom))]);
+        let mut page = text(self.first_prompt(a));
+        page.push(Part::Image(Image::Raw(a.raw.clone(), a.geom)));
+        let mut page = Some(page);
         for ex in &a.exchanges[a.loaded..] {
-            let mut parts = page.take().unwrap_or_default();
-            if let Some(q) = &ex.question {
-                parts.push(Part::Text(q.clone()));
+            if let Some(p) = page.take() {
+                messages.push(Message { role: Role::User, parts: p });
             }
-            messages.push(Message { role: Role::User, parts });
-            messages.push(Message { role: Role::Assistant, parts: text(crate::drawing::for_history(&ex.answer)) });
+            if let Some(q) = &ex.question {
+                messages.push(Message { role: Role::User, parts: text(q.clone()) });
+            }
+            messages.push(Message { role: Role::Assistant, parts: text(ex.answer.clone()) });
         }
-        let mut parts = if a.review { page.take().unwrap_or_default() } else { Vec::new() };
-        parts.extend(new);
-        messages.push(Message { role: Role::User, parts });
-        Request { follow_up: messages.len() > 1, messages, read_words: false }
-    }
-
-    /// CV-19: ask about the page as a first question (the ↻ button of a reviewing visit).
-    fn ask_page(&mut self, now: Instant) {
-        let Some(a) = self.active.as_mut() else { return };
-        if Self::has_current(a) || a.writing {
-            return;
-        }
-        a.review = false;
-        a.auto_maxed = false;
-        Self::hide_question(a);
-        let id = self.next_id;
-        self.next_id += 1;
-        a.id = id;
-        a.follow_up = None;
-        a.answer.clear();
-        a.thinking = false;
-        a.lookup = None;
-        a.asked = now;
-        a.dots = 0;
-        a.truncated = false;
-        a.error = None;
-        a.done = false;
-        a.top = 0;
-        a.auto = self.settings.read_wpm > 0.0;
-        a.next_scroll = None;
-        a.viewing = None;
-        let name = format!("q{}-page.png", a.exchanges.len() + 1);
-        a.cur_names = vec![name.clone()];
-        a.cur_images = vec![(name, Image::Raw(a.raw.clone(), a.geom))];
-        a.dirty = true;
-        a.last_draw = None;
-        let a = self.active.as_ref().unwrap();
-        let page = vec![Part::Text(self.first_prompt(a)), Part::Image(Image::Raw(a.raw.clone(), a.geom))];
-        let req = self.build_request(a, page);
-        self.platform.start_request(id, req);
-        self.redraw_if_due(now);
+        messages.push(Message { role: Role::User, parts: new });
+        Request { follow_up: messages.len() > 1, messages }
     }
 
     fn first_prompt(&self, a: &Active) -> String {
@@ -879,19 +531,13 @@ impl<S: Screen, P: Platform> App<S, P> {
         let Some(a) = self.active.as_ref() else { return };
         let hidden = a.hidden;
         let vr = self.view_rect(hidden);
-        let max = a.max;
-        let in_view = |x: f32, y: f32| !max && vr.h > 40 && contains(&Rect { x: vr.x + 20, y: vr.y + 20, w: vr.w - 40, h: vr.h - 40 }, x, y, 0.0);
+        let in_view = |x: f32, y: f32| contains(&Rect { x: vr.x + 20, y: vr.y + 20, w: vr.w - 40, h: vr.h - 40 }, x, y, 0.0);
         match ev {
             Gesture::Tap { x, y } => {
                 // Generous hit area: buttons are small targets for a finger.
                 let hit = self.buttons(a).into_iter().find(|(_, r)| contains(r, x, y, 20.0)).map(|(i, _)| i);
                 if let Some(icon) = hit {
                     self.press(now, icon);
-                } else if self.wiki_tap(y) {
-                    self.redraw_if_due(now);
-                } else if in_view(x, y) {
-                    // C8: a tap on the question picture brings the page back.
-                    Self::hide_question(self.active.as_mut().unwrap());
                 } // CV-1: a tap elsewhere does nothing
             }
             Gesture::DoubleTap { x, y } if in_view(x, y) => {
@@ -943,17 +589,6 @@ impl<S: Screen, P: Platform> App<S, P> {
     /// CV-6, CV-8, CV-10: the pen. Writes in the sub-panel, highlights on the page view, presses
     /// buttons; its presence near the screen turns touch off (palm rejection).
     pub fn on_pen(&mut self, now: Instant, f: PenFrame) {
-        if self.active.is_none() {
-            // IN-5c: a hand writing or resting near the pen doesn't trigger.
-            if f.in_range {
-                self.idle_pen_near = Some(now);
-                let ev = self.corners.block(&self.contacts);
-                self.on_corner(now, ev);
-            } else if self.idle_pen_near.take().is_some() {
-                self.idle_pen_left = Some(now);
-            }
-            return;
-        }
         let Some(a) = self.active.as_mut() else { return };
         if f.in_range {
             a.last_input = now;
@@ -989,22 +624,10 @@ impl<S: Screen, P: Platform> App<S, P> {
         let a = self.active.as_ref().unwrap();
         let vr = self.view_rect(a.hidden);
         let button = self.buttons(a).into_iter().find(|(_, r)| contains(r, p.0, p.1, 10.0)).map(|(i, _)| i);
-        let reading_results = a.wiki.as_ref().is_some_and(|w| w.stage == Stage::Results);
         let target = if let Some(icon) = button {
             Target::Button(icon)
-        } else if reading_results {
-            // C6: the pen picks a result too.
-            if self.wiki_tap(p.1) {
-                self.redraw_if_due(now);
-            }
-            Target::Nothing
         } else if a.writing && !a.hidden && contains(&self.ink_rect(), p.0, p.1, 0.0) {
             Target::Ink
-        } else if contains(&vr, p.0, p.1, 0.0) && a.show_q {
-            // C8: the pen on the question picture brings the page back; it doesn't mark.
-            let a = self.active.as_mut().unwrap();
-            Self::hide_question(a);
-            Target::Nothing
         } else if contains(&vr, p.0, p.1, 0.0) {
             Target::Mark
         } else {
@@ -1125,95 +748,6 @@ impl<S: Screen, P: Platform> App<S, P> {
     }
 
     /// CV-7, CV-10a, CV-11: send the handwritten question (and the view, if marked).
-    /// C6 (WIKI-10): the handwriting goes to the model to be read as search words.
-    fn wiki_send(&mut self) {
-        let (w, h) = self.screen.size();
-        let ir = self.ink_rect();
-        let a = self.active.as_ref().unwrap();
-        let Some(img) = ink_image(&a.ink, ir, w, h) else { return };
-        let id = self.next_id;
-        self.next_id += 1;
-        self.platform.start_request(id, crate::llm::Request::read_words(img));
-        let a = self.active.as_mut().unwrap();
-        a.writing = false;
-        a.wiki_writing = false;
-        a.ink.clear();
-        let was_max = a.max;
-        a.wiki = Some(WikiState { stage: Stage::Reading, id, words: String::new(), query: String::new(), hits: Vec::new(), layout: Default::default(), top: 0, was_max });
-        a.max = false; // so set_max redraws everything
-        self.set_max(true);
-    }
-
-    /// C6: back from an article to the results; from anything else, back to the answer.
-    fn wiki_back(&mut self) {
-        let lpp = self.panel.lines_per_page();
-        let Some(a) = self.active.as_mut() else { return };
-        let Some(w) = a.wiki.as_mut() else { return };
-        if matches!(w.stage, Stage::Article(_) | Stage::Opening(_)) && !w.hits.is_empty() {
-            w.stage = Stage::Results;
-            w.layout = crate::reader::results(&w.hits, &self.panel, lpp);
-            w.top = 0;
-            w.id = u64::MAX; // an article still loading is no longer wanted
-        } else {
-            if w.stage == Stage::Reading {
-                self.platform.cancel_request(w.id);
-            }
-            let was_max = w.was_max;
-            a.wiki = None;
-            a.max = true; // so set_max redraws everything
-            self.set_max(was_max);
-        }
-        let a = self.active.as_mut().unwrap();
-        a.shown = None;
-        a.dirty = true;
-        a.last_draw = None;
-    }
-
-    /// C6: a search or an article arrived.
-    pub fn on_wiki(&mut self, now: Instant, id: u64, outcome: crate::reader::Outcome) {
-        use crate::reader::Outcome;
-        let lpp = self.panel.lines_per_page();
-        let Some(a) = self.active.as_mut() else { return };
-        let Some(w) = a.wiki.as_mut().filter(|w| w.id == id) else { return };
-        match outcome {
-            Outcome::Hits(h) if h.is_empty() => w.stage = Stage::Failed(format!("Wikipedia: nothing found for \u{201c}{}\u{201d}", w.query)),
-            Outcome::Hits(h) => {
-                w.layout = crate::reader::results(&h, &self.panel, lpp);
-                w.hits = h;
-                w.stage = Stage::Results;
-                w.top = 0;
-            }
-            Outcome::Article(art) => {
-                w.layout = crate::reader::article(&art, &self.panel, lpp);
-                w.stage = Stage::Article(art.title);
-                w.top = 0;
-            }
-            Outcome::Failed(e) => w.stage = Stage::Failed(e),
-        }
-        a.dirty = true;
-        a.last_draw = None;
-        self.redraw_if_due(now);
-    }
-
-    /// C6: a tap (finger or pen) at screen row `y` while results are shown opens that article.
-    fn wiki_tap(&mut self, y: f32) -> bool {
-        let pr = self.panel.rect;
-        let Some(line) = (y >= pr.y as f32).then(|| self.panel.line_at(y as u32 - pr.y)).flatten() else { return false };
-        let id = self.next_id;
-        let Some(a) = self.active.as_mut() else { return false };
-        let Some(w) = a.wiki.as_mut().filter(|w| w.stage == Stage::Results) else { return false };
-        let Some(i) = w.layout.targets.get(w.top + line).copied().flatten() else { return false };
-        let h = &w.hits[i];
-        let job = crate::reader::Job::Read { path: h.path.clone(), title: h.title.clone() };
-        w.stage = Stage::Opening(h.title.clone());
-        w.id = id;
-        a.dirty = true;
-        a.last_draw = None;
-        self.next_id += 1;
-        self.platform.wiki(id, job);
-        true
-    }
-
     fn send(&mut self, now: Instant) {
         let (w, h) = self.screen.size();
         let ir = self.ink_rect();
@@ -1222,7 +756,17 @@ impl<S: Screen, P: Platform> App<S, P> {
             return;
         }
         let vr = self.view_rect(a.hidden);
-        let question = ink_image(&a.ink, ir, w, h);
+        // The question: just the writing, with a margin, black on white.
+        let question = ink::strokes_bbox(&a.ink, INK_PAD, w, h).map(|(x, y, bw, bh)| {
+            let r = Rect { x, y, w: bw, h: bh };
+            let r = Rect { x: r.x.max(ir.x), y: r.y.max(ir.y), ..r };
+            let r = Rect { w: r.w.min(ir.x + ir.w - r.x), h: r.h.min(ir.y + ir.h - r.y), ..r };
+            let mut img = vec![255u8; r.area()];
+            for s in &a.ink {
+                ink::draw_stroke(&mut img, r.w, s, (r.x as f32, r.y as f32), INK_W, 0);
+            }
+            Image::Gray(img, r.w, r.h)
+        });
         let view = (!a.marks.is_empty()).then(|| {
             self.ensure_gray();
             let a = self.active.as_ref().unwrap();
@@ -1264,9 +808,6 @@ impl<S: Screen, P: Platform> App<S, P> {
         a.id = id;
         a.answer.clear();
         a.thinking = false;
-        a.lookup = None;
-        a.asked = now;
-        a.dots = 0;
         a.truncated = false;
         a.error = None;
         a.done = false;
@@ -1274,8 +815,6 @@ impl<S: Screen, P: Platform> App<S, P> {
         a.auto = self.settings.read_wpm > 0.0;
         a.next_scroll = None;
         a.viewing = None;
-        a.auto_maxed = false;
-        Self::hide_question(a);
         a.writing = false;
         a.ink.clear();
         if !a.marks.is_empty() {
@@ -1346,8 +885,7 @@ impl<S: Screen, P: Platform> App<S, P> {
         let Some(a) = self.active.as_ref() else { return };
         // Not under a highlight being drawn: it isn't in `marks` yet and would be wiped.
         let marking = a.stroke.as_ref().is_some_and(|s| s.target == Target::Mark) && a.view_img.is_some();
-        // C7: maximised, the panel covers the view; it's drawn when the panel goes back.
-        if !a.view_dirty || marking || a.max {
+        if !a.view_dirty || marking {
             return;
         }
         if a.moving && a.last_view_draw.is_some_and(|t| now.duration_since(t) < VIEW_INTERVAL) {
@@ -1357,22 +895,7 @@ impl<S: Screen, P: Platform> App<S, P> {
         let buttons = if a.hidden { self.buttons(a) } else { Vec::new() };
         self.ensure_gray();
         let a = self.active.as_ref().unwrap();
-        if a.show_q && a.q_imgs.as_ref().is_none_or(|(v, _)| *v != a.viewing) {
-            let imgs = self.question_images();
-            let a = self.active.as_mut().unwrap();
-            a.q_imgs = Some((a.viewing, imgs));
-        }
-        let a = self.active.as_mut().unwrap();
-        if a.show_q && a.q_imgs.as_ref().is_some_and(|(_, i)| i.is_empty()) {
-            // Nothing to show for this answer (no images, or they couldn't be read).
-            a.show_q = false;
-            a.dirty = true;
-        }
-        let a = self.active.as_ref().unwrap();
-        let mut img = match (&a.q_imgs, a.show_q) {
-            (Some((_, imgs)), true) => question_picture(vr.w, vr.h, imgs),
-            _ => self.view_image(a, vr),
-        };
+        let mut img = self.view_image(a, vr);
         for (icon, r) in buttons {
             draw_icon(&mut img, vr.w as usize, r, icon, true);
         }
@@ -1389,31 +912,10 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// Lines per page for the current layout.
     fn lpp(&self, a: &Active) -> usize {
-        if a.writing {
-            self.panel.lines_per_page_writing()
-        } else if a.wiki.is_some() {
-            self.panel.lines_per_page()
-        } else if a.max && matches!(crate::drawing::split(Self::shown_answer(a)).1, crate::drawing::Svg::Complete(_)) {
-            self.panel.lines_per_page_drawing() // C7: under the drawing
-        } else {
-            self.panel.lines_per_page()
-        }
+        if a.writing { self.panel.lines_per_page_writing() } else { self.panel.lines_per_page() }
     }
 
     pub fn on_key(&mut self, now: Instant, code: u16, down: bool) {
-        let lpp = self.panel.lines_per_page();
-        if let Some(w) = self.active.as_mut().and_then(|a| a.wiki.as_mut()) {
-            // C6: page through results or the article.
-            if down && (code == KEY_RIGHT || code == KEY_LEFT) {
-                let n = w.layout.lines.len();
-                w.top = if code == KEY_RIGHT { if w.top + lpp < n { w.top + lpp } else { w.top } } else { w.top.saturating_sub(lpp) };
-                let a = self.active.as_mut().unwrap();
-                a.dirty = true;
-                a.last_draw = None;
-                self.redraw_if_due(now);
-                return;
-            }
-        }
         let Some(a) = self.active.as_ref() else { return };
         match (code, down) {
             (KEY_RIGHT | KEY_LEFT, true) => {
@@ -1428,13 +930,7 @@ impl<S: Screen, P: Platform> App<S, P> {
                     (Some(v), self.wrapped(a, Some(v)).len().saturating_sub(1) / lpp * lpp)
                 } else if code == KEY_RIGHT && top + lpp >= n && a.viewing.is_some() {
                     let v = shown + 1;
-                    if v < a.exchanges.len() {
-                        (Some(v), 0)
-                    } else if Self::has_current(a) {
-                        (None, 0)
-                    } else {
-                        (a.viewing, top) // CV-19: the last saved answer is the end
-                    }
+                    ((v < a.exchanges.len()).then_some(v), 0)
                 } else if code == KEY_RIGHT {
                     // Snap to page boundaries (auto-scroll can leave the text between pages).
                     (a.viewing, (top / lpp + 1) * lpp)
@@ -1444,10 +940,6 @@ impl<S: Screen, P: Platform> App<S, P> {
                     (a.viewing, top.saturating_sub(lpp))
                 };
                 let a = self.active.as_mut().unwrap();
-                if a.show_q && a.viewing != viewing {
-                    a.view_dirty = true; // C8: that answer's question
-                    a.last_view_draw = None;
-                }
                 a.viewing = viewing;
                 a.top = top;
                 a.auto = false;
@@ -1497,11 +989,6 @@ impl<S: Screen, P: Platform> App<S, P> {
             LlmEvent::Text(t) => {
                 a.answer.push_str(&t);
                 a.dirty = a.dirty || a.viewing.is_none();
-                // C7: a drawing is coming: give it the whole screen (once per answer).
-                if !a.auto_maxed && a.viewing.is_none() && !a.hidden && !a.writing && a.answer.contains("<svg") {
-                    a.auto_maxed = true;
-                    self.set_max(true);
-                }
             }
             LlmEvent::Truncated => a.truncated = true,
             LlmEvent::LookingUp(what) => {
@@ -1542,14 +1029,6 @@ impl<S: Screen, P: Platform> App<S, P> {
             a.notice = None;
             a.trash_armed = None;
             a.dirty = true;
-        }
-        // UI-19: one more dot every 5 s while waiting for the answer to start.
-        if a.answer.trim().is_empty() && !a.done {
-            let n = (now.duration_since(a.asked).as_secs() / DOT_EVERY_S) as usize;
-            if n != a.dots {
-                a.dots = n;
-                a.dirty = a.dirty || a.viewing.is_none();
-            }
         }
         self.flush_ink(now, false);
         self.auto_scroll(now);
@@ -1619,15 +1098,6 @@ impl<S: Screen, P: Platform> App<S, P> {
             .collect();
         let loaded = exchanges.len();
         let page_name = format!("q{}-page.png", loaded + 1);
-        // CV-19: the page as it was last asked about, unchanged → open on the saved answers.
-        let review = loaded > 0 && key.as_ref().is_some_and(|k| {
-            let last = exchanges.iter().rev().flat_map(|e| e.images.iter().rev()).find(|n| n.ends_with("-page.png"));
-            let old = last.and_then(|n| self.platform.load_image(k, n)).and_then(|png| crate::capture::decode_png_g4(&png).ok());
-            old.is_some_and(|(w, h, old)| {
-                (w, h) == (geom.width, geom.height)
-                    && crate::capture::to_gray4(&raw, &geom).is_ok_and(|new| !crate::capture::page_changed(&old, &new, w as usize))
-            })
-        });
         self.active = Some(Active {
             id,
             answer: String::new(),
@@ -1674,28 +1144,12 @@ impl<S: Screen, P: Platform> App<S, P> {
             loaded,
             on_disk: loaded > 0,
             cur_images: vec![(page_name.clone(), Image::Raw(raw.clone(), geom))],
-            show_q: false,
-            q_imgs: None,
-            max: false,
-            auto_maxed: false,
-            drawing: None,
-            wiki_writing: false,
-            wiki: None,
             cur_names: vec![page_name],
             trash_armed: None,
             notice: None,
             pen_near: false,
             pen_left: None,
         });
-        if review {
-            // CV-19: nothing is asked; ✎ or ↻ ask when wanted.
-            let a = self.active.as_mut().unwrap();
-            a.done = true;
-            a.auto = false;
-            a.viewing = Some(loaded - 1);
-            self.redraw_if_due(now);
-            return;
-        }
         if let Some(kb) = self.platform.mem_available_kb().filter(|kb| *kb < LOW_MEMORY_KB) {
             // APP-11: say so instead of asking.
             let a = self.active.as_mut().unwrap();
@@ -1714,18 +1168,10 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// The answer shown (the current one, or an earlier one, CV-12), wrapped.
     fn wrapped(&self, a: &Active, viewing: Option<usize>) -> Vec<String> {
-        let answer = match viewing.and_then(|i| a.exchanges.get(i)) {
-            Some(ex) => ex.answer.as_str(),
-            None => a.answer.trim_start(),
+        let mut body = match viewing.and_then(|i| a.exchanges.get(i)) {
+            Some(ex) => text::clean_markdown(&ex.answer),
+            None => text::clean_markdown(a.answer.trim_start()),
         };
-        // C7: the drawing is shown above the text (maximised), or mentioned.
-        let (answer, svg) = crate::drawing::split(answer);
-        let note = match svg {
-            crate::drawing::Svg::Partial => "[drawing…]\n",
-            crate::drawing::Svg::Complete(_) if !a.max => "[A drawing: maximise the panel to see it.]\n",
-            _ => "",
-        };
-        let mut body = format!("{note}{}", text::clean_markdown(&answer));
         if a.truncated && viewing.is_none() {
             body.push('…');
         }
@@ -1734,9 +1180,6 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// The panel content, and the first line shown (clamped).
     fn make_view(&self, a: &Active) -> (View, usize) {
-        if let Some(w) = &a.wiki {
-            return (self.wiki_view(a, w), w.top);
-        }
         let lines = self.wrapped(a, a.viewing);
         let lpp = self.lpp(a);
         let top = a.top.min(lines.len().saturating_sub(lpp));
@@ -1748,11 +1191,7 @@ impl<S: Screen, P: Platform> App<S, P> {
         let mut status = if current && let Some(e) = &a.error {
             e.clone()
         } else if current && a.answer.trim().is_empty() && !a.done {
-            match &a.lookup {
-                // WIKI-6
-                Some(w) => format!("Wikipedia: {}…", w.chars().take(40).collect::<String>()),
-                None => "thinking…".to_string(),
-            }
+            "thinking…".to_string()
         } else if pages > 1 {
             format!("page {page}/{pages}{}", if done { "" } else { "  …" })
         } else if !done {
@@ -1764,27 +1203,15 @@ impl<S: Screen, P: Platform> App<S, P> {
             // CV-16: this page has history; ← shows it.
             status = format!("{} earlier · thinking…", a.loaded);
         }
-        if current && a.answer.trim().is_empty() && !a.done && a.error.is_none() {
-            status.push_str(&".".repeat(a.dots.min(MAX_DOTS)));
-        }
         if current && a.done && a.error.is_none() && a.key.is_none() {
             // CV-15: the document couldn't be told, so this isn't kept.
             status = if status.is_empty() { "not saved".into() } else { format!("{status} · not saved") };
-        }
-        if !Self::has_current(a) && status.is_empty() {
-            status = "saved".into(); // CV-19
-        }
-        if a.show_q {
-            status = "your question".into(); // C8
-        }
-        if a.wiki_writing {
-            status = "Wikipedia: write what to look up".into(); // C6
         }
         if let Some((n, _)) = &a.notice {
             status = n.clone();
         }
         // CV-12: which question this is, once there's more than one.
-        let total = a.exchanges.len() + usize::from(Self::has_current(a));
+        let total = a.exchanges.len() + 1;
         if total > 1 {
             let n = a.viewing.map_or(total, |i| i + 1);
             status = if status.is_empty() { format!("Q{n}") } else { format!("Q{n} · {status}") };
@@ -1793,41 +1220,14 @@ impl<S: Screen, P: Platform> App<S, P> {
         if current && a.error.is_some() && a.answer.trim().is_empty() {
             shown.clear();
         }
-        // C7: the drawing above the text, when maximised and it's the shown answer's.
-        let drawing = match (&a.drawing, crate::drawing::split(Self::shown_answer(a)).1) {
-            (Some((svg, d)), crate::drawing::Svg::Complete(s)) if a.max && *svg == s => Some(d.clone()),
-            _ => None,
-        };
-        (View { status, lines: shown, writing: a.writing, drawing, ..self.flags(a) }, top)
-    }
-
-    /// C6: what the panel shows while in Wikipedia.
-    fn wiki_view(&self, a: &Active, w: &WikiState) -> View {
-        let lpp = self.panel.lines_per_page();
-        let n = w.layout.lines.len();
-        let pages = n.div_ceil(lpp).max(1);
-        let page = if pages > 1 { format!(" · page {}/{pages}", w.top / lpp + 1) } else { String::new() };
-        let quoted = |q: &str| format!("\u{201c}{q}\u{201d}");
-        let status = match &w.stage {
-            Stage::Reading => "Wikipedia: reading your writing…".to_string(),
-            Stage::Searching => format!("Wikipedia: {}…", quoted(&w.query)),
-            Stage::Results => format!("Wikipedia: {}{page}", quoted(&w.query)),
-            Stage::Opening(t) => format!("Wikipedia: opening {t}…"),
-            Stage::Article(t) => format!("{t}{page}"),
-            Stage::Failed(e) => e.clone(),
-        };
-        let shown = matches!(w.stage, Stage::Results | Stage::Article(_));
-        let end = (w.top + lpp).min(n);
-        let lines = if shown { w.layout.lines[w.top.min(end)..end].to_vec() } else { Vec::new() };
-        let figures = if shown { w.layout.figures.iter().filter(|(i, _)| (w.top..end).contains(i)).map(|(i, d)| (i - w.top, d.clone())).collect() } else { Vec::new() };
-        View { status, lines, figures, ..self.flags(a) }
+        (View { status, lines: shown, pen: Self::can_ask(a), writing: a.writing, trash: Self::show_trash(a) }, top)
     }
 
     /// UI-15: scroll the answer at reading pace: once the first page is full, wait as long as it
     /// takes to read it, then move `scroll_lines` up, waiting as long as the new lines take.
     fn auto_scroll(&mut self, now: Instant) {
         let Some(a) = self.active.as_ref() else { return };
-        if !a.auto || a.viewing.is_some() || a.wiki.is_some() || a.next_scroll.is_some_and(|t| now < t) {
+        if !a.auto || a.viewing.is_some() || a.next_scroll.is_some_and(|t| now < t) {
             return;
         }
         let lines = self.wrapped(a, None);
@@ -1969,12 +1369,6 @@ pub(crate) mod fakes {
         pub page: Option<PageKey>,
         pub disk: std::collections::HashMap<String, (Conversation, Vec<String>)>,
         pub cleared: usize,
-        /// Saved image bytes by name (CV-19).
-        pub images: std::collections::HashMap<String, Vec<u8>>,
-        /// Keep saved images in `images`, as PNG, like the tablet (C8).
-        pub keep_images: bool,
-        /// C6: Wikipedia jobs asked for.
-        pub wiki_jobs: Vec<(u64, crate::reader::Job)>,
         pub mem_kb: Option<u64>,
         pub cancelled: Vec<u64>,
         pub grab_log: Vec<&'static str>,
@@ -2011,17 +1405,7 @@ pub(crate) mod fakes {
         fn save_conversation(&mut self, key: &PageKey, conv: Conversation, images: Vec<(String, Image)>) {
             let k = format!("{}/{}", key.doc, key.page);
             let mut files = self.disk.remove(&k).map(|d| d.1).unwrap_or_default();
-            for (n, img) in images {
-                if self.keep_images {
-                    let png = match &img {
-                        Image::Png(p) => p.clone(),
-                        Image::Raw(raw, g) => crate::capture::raw_to_png(raw, g).unwrap(),
-                        Image::Gray(px, w, h) => crate::capture::encode_png4(&px.iter().map(|v| v >> 4).collect::<Vec<_>>(), *w, *h).unwrap(),
-                    };
-                    self.images.insert(n.clone(), png);
-                }
-                files.push(n);
-            }
+            files.extend(images.into_iter().map(|(n, _)| n));
             self.disk.insert(k, (conv, files));
         }
         fn clear_conversation(&mut self, key: &PageKey) {
@@ -2030,12 +1414,6 @@ pub(crate) mod fakes {
         }
         fn now_unix(&self) -> u64 {
             1_800_000_000
-        }
-        fn load_image(&mut self, _key: &PageKey, name: &str) -> Option<Vec<u8>> {
-            self.images.get(name).cloned()
-        }
-        fn wiki(&mut self, id: u64, job: crate::reader::Job) {
-            self.wiki_jobs.push((id, job));
         }
         fn mem_available_kb(&self) -> Option<u64> {
             self.mem_kb
@@ -2064,7 +1442,6 @@ mod tests {
             scroll_lines: 3,
             user_prompt: "Help me.".into(),
             model: "test-model".into(),
-            wiki: true,
         };
         let platform = FakePlatform { page: Some(page_key(26)), ..FakePlatform::default() };
         App::new(FakeScreen::new(W, H), platform, panel, settings)
@@ -2899,169 +2276,6 @@ mod tests {
         a.platform.disk.get(&format!("a5c8c70d-06e0-4538-832e-c47579f8efd8/{page}"))
     }
 
-    /// CV-19: keep what the page looked like when it was asked about (as the tablet saves it).
-    fn keep_page_image(a: &mut App<FakeScreen, FakePlatform>, name: &str) {
-        let g = Geometry { width: a.screen.w, height: a.screen.h, stride: a.screen.w * 2, yoffset: 0 };
-        let png = crate::capture::raw_to_png(&a.screen.px, &g).unwrap();
-        a.platform.images.insert(name.into(), png);
-    }
-
-    /// CV-19: an unchanged page opens on the saved answers without asking; → stops at the last
-    /// one; a follow-up sends the page along with the question.
-    #[test]
-    fn cv19_unchanged_page_opens_the_saved_answers() {
-        let mut a = app();
-        let t0 = Instant::now();
-        let t = two_questions(&mut a, t0);
-        keep_page_image(&mut a, "q1-page.png");
-        let asked = a.platform.requests.len();
-        let t = trigger(&mut a, t + Duration::from_secs(5));
-        assert_eq!(a.platform.requests.len(), asked, "nothing sent");
-        let v = a.view().unwrap();
-        assert_eq!(v.status, "Q2 · saved");
-        assert_eq!(v.lines, ["Q: when?", "In 1981."]);
-        assert!(v.pen && v.ask && v.trash);
-        a.on_key(t + Duration::from_millis(100), KEY_LEFT, true);
-        assert_eq!(a.view().unwrap().status, "Q1 · saved");
-        a.on_key(t + Duration::from_millis(200), KEY_RIGHT, true);
-        a.on_key(t + Duration::from_millis(300), KEY_RIGHT, true);
-        assert_eq!(a.view().unwrap().status, "Q2 · saved", "the last saved answer is the end");
-        // A handwritten follow-up: earlier turns as text, then the page with the question.
-        let b = button(&a, Icon::Pen);
-        tap(&mut a, t + Duration::from_secs(1), b);
-        let ir = a.ink_rect();
-        let y = (ir.y + 60) as f32;
-        let t = write(&mut a, t + Duration::from_secs(2), (300.0, y), (600.0, y));
-        let b = button(&a, Icon::Send);
-        let t = pen_tap(&mut a, t, b);
-        let (_, req) = a.platform.requests.last().unwrap();
-        let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
-        assert_eq!(roles, [Role::User, Role::Assistant, Role::User, Role::Assistant, Role::User]);
-        assert_eq!(texts(&req.messages[4]), [REVIEW_PAGE, FOLLOW_UP_INK]);
-        assert_eq!(req.images().count(), 2, "the page and the question");
-        assert!(!a.view().unwrap().ask);
-        assert_eq!(a.view().unwrap().status, "Q3 · 2 earlier · thinking…");
-        answer(&mut a, t, "Q: why?\nBecause.");
-        let (c, _) = saved(&a, 26).unwrap();
-        assert_eq!(c.exchanges.len(), 3);
-        assert_eq!(c.exchanges[2].images, ["q3-question.png"]);
-        // The next follow-up keeps the page with the first question of this visit.
-        let b = button(&a, Icon::Pen);
-        let t = pen_tap(&mut a, t + Duration::from_secs(5), b); // the pen is still near: it presses buttons
-        let t = write(&mut a, t + Duration::from_secs(1), (300.0, y), (600.0, y));
-        let b = button(&a, Icon::Send);
-        pen_tap(&mut a, t, b);
-        let (_, req) = a.platform.requests.last().unwrap();
-        let roles: Vec<Role> = req.messages.iter().map(|m| m.role).collect();
-        assert_eq!(roles, [Role::User, Role::Assistant, Role::User, Role::Assistant, Role::User, Role::Assistant, Role::User]);
-        assert_eq!(texts(&req.messages[4])[0], REVIEW_PAGE);
-        assert_eq!(req.images().count(), 2);
-    }
-
-    fn dark_rows(img: &[u8], w: u32) -> Vec<u32> {
-        img.chunks(w as usize).enumerate().filter(|(_, r)| r.iter().any(|&v| v < 80)).map(|(y, _)| y as u32).collect()
-    }
-
-    /// C8: [?] shows the shown answer's question in the page view: the page for a first
-    /// question, the handwriting for a follow-up; ← → follow along; the pen on it, a tap on it,
-    /// [?] again or ✎ bring the page back.
-    #[test]
-    fn c8_question_button_shows_what_was_asked() {
-        let mut a = app();
-        a.platform.keep_images = true;
-        let t0 = Instant::now();
-        let t = two_questions(&mut a, t0);
-        assert_eq!(saved(&a, 26).unwrap().1, ["q1-page.png", "q2-question.png"]);
-        let t = trigger(&mut a, t + Duration::from_secs(5));
-        assert_eq!(a.view().unwrap().status, "Q2 · saved", "unchanged page (CV-19)");
-        assert!(a.view().unwrap().question);
-        // Q2 was handwritten, no marks: the writing alone, in the middle of the view.
-        let b = button(&a, Icon::Question);
-        let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
-        let v = a.view().unwrap();
-        assert_eq!(v.status, "Q2 · your question");
-        assert_eq!(v.lines, ["Q: when?", "In 1981."], "the answer stays below");
-        let act = a.active.as_ref().unwrap();
-        let (_, imgs) = act.q_imgs.as_ref().unwrap();
-        assert_eq!(imgs.iter().map(|i| i.writing).collect::<Vec<_>>(), [true]);
-        let vr = a.view_rect(false);
-        let rows = dark_rows(act.view_img.as_ref().unwrap(), vr.w);
-        assert!(!rows.is_empty() && rows.iter().all(|&y| (vr.h / 2).abs_diff(y) < 40), "writing centred: {rows:?}");
-        // ← : Q1's question was the page itself.
-        a.on_key(t + Duration::from_millis(100), KEY_LEFT, true);
-        a.redraw_view(t + Duration::from_millis(100));
-        assert_eq!(a.view().unwrap().status, "Q1 · your question");
-        let act = a.active.as_ref().unwrap();
-        let (v, imgs) = act.q_imgs.as_ref().unwrap();
-        assert_eq!(*v, Some(0));
-        assert_eq!(imgs.iter().map(|i| (i.writing, i.w, i.h)).collect::<Vec<_>>(), [(false, W, H)]);
-        // The pen on the picture: the page view again, no mark made.
-        let t = pen_tap(&mut a, t + Duration::from_secs(2), (700.0, 400.0));
-        assert_eq!(a.view().unwrap().status, "Q1 · saved");
-        assert!(a.active.as_ref().unwrap().marks.is_empty());
-        // [?] twice toggles; ✎ also brings the page back.
-        let b = button(&a, Icon::Question);
-        let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
-        assert_eq!(a.view().unwrap().status, "Q1 · your question");
-        let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
-        assert_eq!(a.view().unwrap().status, "Q1 · saved");
-        let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
-        let p = button(&a, Icon::Pen);
-        pen_tap(&mut a, t + Duration::from_secs(1), p);
-        assert!(!a.active.as_ref().unwrap().show_q);
-        assert!(!a.view().unwrap().question, "no [?] while writing");
-    }
-
-    /// C8: a marked view above the writing, neither overlapping, both inside the view.
-    #[test]
-    fn c8_question_picture_layout() {
-        let (w, h) = (1404, 936);
-        let view = QImage { writing: false, w, h, grey: vec![0; (w * h) as usize] };
-        let hand = QImage { writing: true, w: 900, h: 200, grey: vec![0; 900 * 200] };
-        let img = question_picture(w, h, &[hand, view]);
-        let rows = dark_rows(&img, w);
-        // Two dark blocks: the view (scaled to fit above) and the writing (full size, at the bottom).
-        let gap = rows.windows(2).find(|p| p[1] > p[0] + 1).expect("a gap between them");
-        assert!(gap[0] < h - 24 - 200 - 2, "view ends above the writing: {gap:?}");
-        assert_eq!(*rows.last().unwrap(), h - 24 - 1, "writing ends at the margin");
-        assert!(rows[0] >= 20);
-    }
-
-    /// CV-19: ↻ asks about the unchanged page; a changed page is asked about straight away.
-    #[test]
-    fn cv19_ask_again_and_changed_page() {
-        let mut a = app();
-        let t0 = Instant::now();
-        let t = two_questions(&mut a, t0);
-        keep_page_image(&mut a, "q1-page.png");
-        let t = trigger(&mut a, t + Duration::from_secs(5));
-        let b = button(&a, Icon::Ask);
-        tap(&mut a, t + Duration::from_secs(1), b);
-        let (_, req) = a.platform.requests.last().unwrap();
-        assert_eq!(texts(req.messages.last().unwrap()), [format!("Help me.{RESUMED}")]);
-        assert_eq!(a.view().unwrap().status, "Q3 · 2 earlier · thinking…");
-        answer(&mut a, t + Duration::from_secs(2), "Marked: \"x\".\nAgain.");
-        assert_eq!(saved(&a, 26).unwrap().0.exchanges[2].images, ["q3-page.png"]);
-        let t = close(&mut a, t + Duration::from_secs(3));
-        // A new mark on the page (a 40 px stroke): asked about straight away.
-        let w = a.screen.w as usize;
-        for y in 700..705 {
-            for x in 600..640 {
-                a.screen.px[(y * w + x) * 2] = 0;
-                a.screen.px[(y * w + x) * 2 + 1] = 0;
-            }
-        }
-        let asked = a.platform.requests.len();
-        let t = trigger(&mut a, t + Duration::from_secs(5));
-        assert_eq!(a.platform.requests.len(), asked + 1);
-        assert_eq!(a.view().unwrap().status, "Q4 · 3 earlier · thinking…");
-        // No saved image to compare with (older conversations): asked, as before.
-        a.platform.images.clear();
-        let t = close(&mut a, t + Duration::from_secs(1));
-        trigger(&mut a, t + Duration::from_secs(5));
-        assert_eq!(a.platform.requests.len(), asked + 2);
-    }
-
     #[test]
     fn cv14_saved_after_each_answer() {
         let mut a = app();
@@ -3191,43 +2405,6 @@ mod tests {
         a.on_llm(t, 1, LlmEvent::Text("partial".into()));
         a.on_llm(t, 1, LlmEvent::Error("Stalled".into()));
         assert!(a.platform.disk.is_empty(), "a broken answer isn't kept");
-    }
-
-    /// UI-19: a dot is added every 5 s while waiting, then they go when the answer starts.
-    #[test]
-    fn ui19_dots_while_waiting() {
-        let mut a = app();
-        let t0 = Instant::now();
-        let t = trigger(&mut a, t0); // asked when the trigger fired, just before t
-        assert_eq!(a.view().unwrap().status, "thinking…");
-        a.on_tick(t + Duration::from_millis(5000));
-        assert_eq!(a.view().unwrap().status, "thinking….");
-        a.on_tick(t + Duration::from_millis(17000));
-        assert_eq!(a.view().unwrap().status, "thinking…...");
-        a.on_llm(t + Duration::from_millis(17000), 1, LlmEvent::LookingUp("Lamport".into()));
-        a.on_tick(t + Duration::from_millis(20000));
-        assert_eq!(a.view().unwrap().status, "Wikipedia: Lamport…....");
-        a.on_llm(t + Duration::from_millis(21000), 1, LlmEvent::Text("Answer.".into()));
-        a.on_tick(t + Duration::from_millis(26000));
-        assert_eq!(a.view().unwrap().status, "…");
-    }
-
-    /// WIKI-6: the panel says what's being looked up until the answer starts.
-    #[test]
-    fn wiki6_lookup_shown_while_thinking() {
-        let mut a = app();
-        let t0 = Instant::now();
-        let t = trigger(&mut a, t0);
-        a.on_llm(t, 1, LlmEvent::Thinking);
-        a.on_llm(t, 1, LlmEvent::LookingUp("Peterson's algorithm".into()));
-        assert_eq!(a.view().unwrap().status, "Wikipedia: Peterson's algorithm…");
-        a.on_llm(t, 1, LlmEvent::Text("Gary L. Peterson.".into()));
-        assert_eq!(a.view().unwrap().status, "…");
-        a.on_llm(t, 1, LlmEvent::Text("\n\nWikipedia: Peterson's algorithm".into()));
-        a.on_llm(t, 1, LlmEvent::Done);
-        let v = a.view().unwrap();
-        assert_eq!(v.lines.last().unwrap(), "Wikipedia: Peterson's algorithm");
-        assert_eq!(v.status, "");
     }
 
     #[test]
