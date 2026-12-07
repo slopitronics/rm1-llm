@@ -35,7 +35,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 fn usage() -> ! {
     eprintln!(
         "usage: rm1-llm [--config PATH] [run | capture OUT.png | capture --from-raw DUMP --width W \
-         --height H --stride S OUT.png | ask IN.png | show TEXT|- [--seconds N] | devices [--check-grab]]"
+         --height H --stride S OUT.png | ask IN.png | show TEXT|- [--seconds N] | devices [--check-grab] | wiki search|open TEXT | page]"
     );
     std::process::exit(2);
 }
@@ -66,6 +66,8 @@ fn main() {
         "show" => cmd_show(cfg, rest),
         "devices" => cmd_devices(cfg, rest),
         "spike-pan" => cmd_spike_pan(),
+        "wiki" => cmd_wiki(cfg, rest),
+        "page" => cmd_page(cfg),
         "-h" | "--help" | "help" => usage(),
         _ => usage(),
     };
@@ -121,6 +123,50 @@ fn cmd_capture(args: &[String]) -> Res {
     Ok(())
 }
 
+// --- page -----------------------------------------------------------------------------------
+
+/// CV-15b: which document and page the app would save a conversation under, and why.
+fn cmd_page(cfg: Config) -> Res {
+    let t0 = Instant::now();
+    let journal = xochitl_journal();
+    let xochitl = std::path::Path::new(&cfg.conversations.xochitl_dir);
+    println!("journal: {:?}", store::journal_doc(&journal));
+    println!("metadata only (old method): {:?}", store::current_page(xochitl));
+    match store::current_page_from(xochitl, &journal) {
+        Some(k) => println!("page {} of {} ({})", k.page + 1, k.doc, k.name),
+        None => println!("no open document"),
+    }
+    eprintln!("[{:?}]", t0.elapsed());
+    Ok(())
+}
+
+/// xochitl's log since boot (CV-15b); empty if it can't be read.
+fn xochitl_journal() -> String {
+    std::process::Command::new("journalctl")
+        .args(["-b", "-u", "xochitl", "-o", "short-unix", "--no-pager"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+// --- wiki -----------------------------------------------------------------------------------
+
+/// C4: run one lookup as the model would, and print what it would read.
+fn cmd_wiki(cfg: Config, args: &[String]) -> Res {
+    let (Some(what), Some(text)) = (args.first(), args.get(1)) else { usage() };
+    let mut w = rm1_llm::wiki::Wiki::new(&cfg.wikipedia).ok_or("set [wikipedia] url in config.toml")?;
+    let (tool, key) = match what.as_str() {
+        "search" => ("search_wikipedia", "query"),
+        "open" => ("open_article", "title"),
+        _ => usage(),
+    };
+    let t0 = Instant::now();
+    let l = w.call(tool, &serde_json::json!({ key: text }).to_string(), &Cancel::new());
+    println!("{}", l.result);
+    eprintln!("[{} chars in {:?}]", l.result.chars().count(), t0.elapsed());
+    Ok(())
+}
+
 // --- ask ------------------------------------------------------------------------------------
 
 fn cmd_ask(cfg: Config, args: &[String]) -> Res {
@@ -143,6 +189,7 @@ fn cmd_ask(cfg: Config, args: &[String]) -> Res {
             let _ = std::io::stdout().flush();
         }
         LlmEvent::Truncated => print!("…"),
+        LlmEvent::LookingUp(w) => eprintln!("[Wikipedia: {w} {:?}]", t0.elapsed()),
         LlmEvent::Done => println!(),
         LlmEvent::Error(e) => result = Err(e),
     });
@@ -364,12 +411,21 @@ impl Platform for RealPlatform {
             return None;
         }
         let t0 = Instant::now();
-        let key = store::current_page(std::path::Path::new(&self.cfg.conversations.xochitl_dir));
+        // CV-15b: xochitl's journal says which document is open (0.1 s on the tablet).
+        let journal = xochitl_journal();
+        let key = store::current_page_from(std::path::Path::new(&self.cfg.conversations.xochitl_dir), &journal);
         match &key {
             Some(k) => eprintln!("rm1-llm: page {} of {} ({}) in {:?}", k.page + 1, k.doc, k.name, t0.elapsed()),
-            None => eprintln!("rm1-llm: open document not found: not saving"),
+            None => eprintln!("rm1-llm: no open document ({:?}): not saving", store::journal_doc(&journal)),
         }
         key
+    }
+
+    fn load_image(&mut self, key: &store::PageKey, name: &str) -> Option<Vec<u8>> {
+        if name.contains('/') || self.cfg.conversations.dir.is_empty() {
+            return None;
+        }
+        std::fs::read(store::page_dir(std::path::Path::new(&self.cfg.conversations.dir), key).join(name)).ok()
     }
 
     fn load_conversation(&mut self, key: &store::PageKey) -> Option<store::Conversation> {
@@ -495,7 +551,7 @@ fn run(cfg: Config) -> Res {
     };
     eprintln!("rm1-llm: screen {w}x{h}, touch range {}x{}, endpoint {:?}", map.x_max, map.y_max, cfg.endpoint);
     // For the e2e harness, which taps the buttons.
-    for (icon, r) in panel.status_buttons(true, true).into_iter().chain(panel.write_buttons()) {
+    for (icon, r) in panel.status_buttons(true, true, true, true).into_iter().chain(panel.write_buttons()) {
         eprintln!("rm1-llm: button {icon:?} at {} {}", r.x + r.w / 2, panel.rect.y + r.y + r.h / 2);
     }
     let ia = panel.ink_area();

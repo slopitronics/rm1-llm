@@ -42,6 +42,8 @@ Python 3 stdlib only, so it runs on the dev host without installs. Serves `/v1/m
 | `http_500`, `http_400` | Error status with a vLLM-style JSON error body | LLM-10 |
 | `garbage` | Malformed JSON in a `data:` line | LLM-9 |
 | `drop` | Closes the connection mid-stream | APP-6 |
+| `lookup` | Tool calls: search, open, then an answer quoting the tool result. The same server answers kiwix-serve's `/search`, `/content/…` and `/catalog/v2/entries` | WIKI-3, 7 |
+| `lookup_forever` | A tool call on every request | WIKI-4 |
 
 Connection refused and connect timeout are tested by pointing the client at a closed port and at a non-routable address (e.g. `10.255.255.1`).
 

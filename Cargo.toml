@@ -16,6 +16,7 @@ ab_glyph = "0.2"
 
 [dev-dependencies]
 flate2 = "1"
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts"] }  # C7 spike only (examples/svg2png.rs)
 
 [profile.release]
 opt-level = "s"

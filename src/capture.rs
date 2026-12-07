@@ -81,6 +81,42 @@ pub fn raw_to_png(raw: &[u8], g: &Geometry) -> Result<Vec<u8>, String> {
 
 /// Decode a greyscale PNG into one byte per pixel, scaled back to 0..=15. Used by tests and
 /// by the e2e harness checks.
+/// CV-19: has the page changed since `old` (both 0..=15 grey, `width` wide)? New ink is a solid
+/// stroke: at least 4 cells of 8×8 px with 6+ pixels changed by 4+ levels. xochitl redrawing the
+/// same ink only flips isolated edge pixels: 0 such cells on the tablet's real pairs (2026-12-07),
+/// while a 25 px tick gives 7 and a 60 px underline 13.
+/// CV-19: the area of xochitl's page-number label, ignored when comparing (from the bottom edge,
+/// and either side of the middle). Measured 2026-12-07: x 568–832, y 1800–1856 on 1404 × 1872.
+const LABEL_H: usize = 84;
+const LABEL_HALF_W: usize = 200;
+
+pub fn page_changed(old: &[u8], new: &[u8], width: usize) -> bool {
+    if old.len() != new.len() || width == 0 {
+        return true;
+    }
+    const CELL: usize = 8;
+    let cols = width.div_ceil(CELL);
+    let height = old.len() / width;
+    let mut counts = vec![0u8; cols * height.div_ceil(CELL)];
+    let mut dense = 0;
+    // xochitl's "Page 14 of 87" label, shown for a while after opening a document or turning a
+    // page (bottom centre, ~260 × 50 px on the rM1): not a change to the page.
+    let label = |i: usize| i / width + LABEL_H >= height && (i % width).abs_diff(width / 2) < LABEL_HALF_W;
+    for (i, (a, b)) in old.iter().zip(new).enumerate() {
+        if a.abs_diff(*b) >= 4 && !label(i) {
+            let c = &mut counts[(i / width / CELL) * cols + (i % width) / CELL];
+            *c = c.saturating_add(1);
+            if *c == 6 {
+                dense += 1;
+                if dense >= 4 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn decode_png_g4(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut dec = png::Decoder::new(png_bytes);
     dec.set_transformations(png::Transformations::EXPAND);
@@ -100,6 +136,56 @@ pub fn decode_png_g4(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cv19_page_changed_ignores_redraw_noise() {
+        let w = 1404;
+        let old = vec![15u8; w * 1872];
+        // Isolated edge pixels flipped (xochitl redrawing ink): not a change.
+        let mut noise = old.clone();
+        for i in (0..noise.len()).step_by(37) {
+            noise[i] = 9;
+        }
+        assert!(!page_changed(&old, &noise, w));
+        // A 30 px stroke, 4 px wide: a change.
+        let mut stroke = old.clone();
+        for y in 50..54 {
+            for x in 40..70 {
+                stroke[y * w + x] = 0;
+            }
+        }
+        assert!(page_changed(&old, &stroke, w));
+        // A dot is too small to count.
+        let mut dot = old.clone();
+        for y in 50..54 {
+            for x in 40..44 {
+                dot[y * w + x] = 0;
+            }
+        }
+        assert!(!page_changed(&old, &dot, w));
+        assert!(page_changed(&old, &old[..w * 50], w), "different sizes");
+    }
+    /// CV-19: xochitl's "Page 14 of 87" label (bottom centre) coming or going isn't a change; a
+    /// mark beside it is.
+    #[test]
+    fn cv19_page_label_is_not_a_change() {
+        let (w, h) = (1404usize, 1872usize);
+        let old = vec![15u8; w * h];
+        let mut new = old.clone();
+        for y in 1800..1856 {
+            for x in 568..832 {
+                new[y * w + x] = 0;
+            }
+        }
+        assert!(!page_changed(&old, &new, w));
+        for y in 1820..1826 {
+            for x in 200..260 {
+                new[y * w + x] = 0;
+            }
+        }
+        assert!(page_changed(&old, &new, w), "an underline on the last line, left of the label");
+    }
+
 
     fn geom(w: u32, h: u32, stride: u32) -> Geometry {
         Geometry { width: w, height: h, stride, yoffset: 0 }

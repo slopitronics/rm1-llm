@@ -9,6 +9,9 @@ later requests with  POST /mock/scenario  {"scenario": "stall"}  (used by the de
 since the app doesn't send the header). GET /mock/requests lists saved requests.
 
 --port 0 picks a free port; with --port-file the chosen port is written there (for tests).
+
+C4: the same server also plays kiwix-serve (GET /search?...&format=xml, /content/<book>/<title>,
+/catalog/v2/entries), and the scenarios `lookup`, `lookup_markup` and `lookup_forever` make tool calls.
 """
 import argparse
 import base64
@@ -17,6 +20,7 @@ import os
 import struct
 import threading
 import time
+import urllib.parse
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -67,17 +71,35 @@ def validate(body: dict):
         assert isinstance(body.get("model"), str) and body["model"], "model missing"
         msgs = body["messages"]
         assert msgs[0]["role"] == "system", "first message must be system"
-        roles = [m["role"] for m in msgs[1:]]
+        # C4: an assistant turn with tool_calls is followed by one tool message per call.
+        roles = []
+        for i, m in enumerate(msgs[1:], 1):
+            if m["role"] == "tool":
+                prev = next(p for p in reversed(msgs[:i]) if p["role"] != "tool")
+                ids = [c["id"] for c in prev.get("tool_calls") or []]
+                assert m.get("tool_call_id") in ids, f"tool result {m.get('tool_call_id')} answers no call"
+                assert isinstance(m["content"], str), "tool content must be text"
+                continue
+            if m.get("tool_calls"):
+                assert msgs[i + 1:] and msgs[i + 1]["role"] == "tool", "tool calls without results"
+                continue  # part of the assistant's turn, which goes on after the results
+            roles.append(m["role"])
         want = ["user" if i % 2 == 0 else "assistant" for i in range(len(roles))]
-        assert roles == want and roles[-1] == "user", f"roles {roles}: want user/assistant turns ending with user"
+        assert roles == want, f"roles {roles}: want user/assistant turns"
+        assert msgs[-1]["role"] in ("user", "tool"), "must end with user or tool"
         user = msgs[1]
         texts = [p for p in user["content"] if p["type"] == "text"]
         assert texts and texts[0]["text"], "user text missing"
         pngs = []
         prefix = "data:image/png;base64,"
         for m in msgs[1:]:
+            if m["role"] == "tool":
+                continue
             if m["role"] == "assistant":
-                assert isinstance(m["content"], str), "assistant content must be text"
+                assert isinstance(m["content"], str) or (m["content"] is None and m.get("tool_calls")), \
+                    "assistant content must be text"
+                for c in m.get("tool_calls") or []:
+                    json.loads(c["function"]["arguments"])
                 continue
             for p in m["content"]:
                 if p["type"] != "image_url":
@@ -115,12 +137,38 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        url = urllib.parse.urlparse(self.path)
+        if url.path == "/search":
+            q = urllib.parse.parse_qs(url.query).get("pattern", [""])[0]
+            items = "" if q == "nothing" else (
+                "<item><title>Peterson&apos;s algorithm</title><link>/content/wiki_mock/Peterson%27s_algorithm</link>"
+                "<description>...<b>Peterson</b>'s algorithm is for mutual exclusion...</description></item>")
+            return self.send_text(200, f"<rss><channel><title>Search: {q}</title>{items}</channel></rss>", "text/xml")
+        if url.path == "/catalog/v2/entries":
+            return self.send_text(200, '<feed><entry><link type="text/html" href="/content/wiki_mock" /></entry></feed>', "text/xml")
+        if urllib.parse.unquote(url.path) == "/content/wiki_mock/Peterson's_algorithm":
+            return self.send_text(200, '<html><body><div id="mw-content-text"><p><b>Peterson\'s algorithm</b> '
+                                  'was formulated by Gary L. Peterson in 1981.</p></div></body></html>', "text/html")
+        if url.path == "/content/wiki_mock/Peterson":
+            self.send_response(302)
+            self.send_header("Location", "/content/wiki_mock/Peterson%27s_algorithm")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/v1/models":
             self.send_json(200, {"object": "list", "data": [{"id": "mock", "object": "model"}]})
         elif self.path == "/mock/requests":
             self.send_json(200, {"count": state["count"], "scenario": state["scenario"]})
         else:
             self.send_json(404, {"error": {"message": "not found"}})
+
+    def send_text(self, code, text, ctype):
+        data = text.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def read_body(self):
         n = int(self.headers.get("Content-Length", "0"))
@@ -158,6 +206,7 @@ class Handler(BaseHTTPRequestHandler):
         if not ok:
             return self.send_json(400, {"error": {"message": f"mock: invalid request: {reason}"}})
         scenario = self.headers.get("X-Mock-Scenario") or state["scenario"]
+        self.body = body
         getattr(self, "s_" + scenario, self.s_unknown)()
 
     # --- streaming helpers -------------------------------------------------
@@ -211,6 +260,52 @@ class Handler(BaseHTTPRequestHandler):
             self.event({"content": w + " "})
         self.event({}, finish="stop")
         self.end_stream()
+
+    def tool_call(self, name, args, call_id):
+        """Like vLLM: id and name first, then the arguments in pieces."""
+        self.start_stream()
+        self.event({"reasoning_content": "I should look this up. "})
+        self.event({"tool_calls": [{"index": 0, "id": call_id, "type": "function",
+                                    "function": {"name": name, "arguments": ""}}]})
+        a = json.dumps(args)
+        for i in range(0, len(a), 7):
+            self.event({"tool_calls": [{"index": 0, "function": {"arguments": a[i:i + 7]}}]})
+        self.event({}, finish="tool_calls")
+        self.end_stream()
+
+    def s_lookup(self):
+        """Search, open the first hit, then answer quoting what the tool said."""
+        tools = [m for m in self.body["messages"] if m["role"] == "tool"]
+        assert self.body.get("tools"), "tools missing"
+        if len(tools) == 0:
+            return self.tool_call("search_wikipedia", {"query": "Peterson algorithm"}, "call-a")
+        if len(tools) == 1:
+            return self.tool_call("open_article", {"title": "Peterson's algorithm"}, "call-b")
+        self.stream_text("Peterson is Gary L. Peterson. Tool said: " + tools[-1]["content"].splitlines()[-1])
+
+    def s_lookup_markup(self):
+        """LLM-13a/b: like vLLM when its parser holds back a call it then can't parse: thinking,
+        a silence longer than the client's normal stall timeout, then the call as plain text."""
+        tools = [m for m in self.body["messages"] if m["role"] == "tool"]
+        if tools:
+            return self.stream_text("Answer after markup. Tool said: " + tools[-1]["content"].splitlines()[0])
+        self.start_stream()
+        self.event({"reasoning_content": "Look it up. "})
+        time.sleep(1.5)
+        self.event({"content": "<tool_call>\n<function=search_wikipedia>\n<parameter=query>\nPeterson\n"
+                               "</parameter>\n</function>\n</tool_call>"})
+        self.event({}, finish="stop")
+        self.end_stream()
+
+    def s_lookup_search_only(self):
+        tools = [m for m in self.body["messages"] if m["role"] == "tool"]
+        if tools:
+            return self.stream_text("From the search: Peterson.")
+        self.tool_call("search_wikipedia", {"query": "Peterson algorithm"}, "call-s")
+
+    def s_lookup_forever(self):
+        n = sum(m["role"] == "tool" for m in self.body["messages"])
+        self.tool_call("search_wikipedia", {"query": f"again {n}"}, f"call-{n}")
 
     def s_split(self):
         # Chunks cut mid-line and mid-UTF-8 character, CRLF line ends, comments.

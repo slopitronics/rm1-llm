@@ -46,12 +46,27 @@ Everything is checked: the `.zim` against Kiwix's SHA-256, and kiwix-tools again
 (the only checksum they publish for it; the archive is fetched from their master server, not a
 mirror, over HTTPS). A failed check stops the script.
 
+**Faster download:** `download.kiwix.org` hands out a mirror that may be slow. In this example the
+default ran at ~5 MB/s while one mirror ran at 55–70 MB/s. List the mirrors and time each one:
+
+    Z=https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2026-08.zim
+    curl -sL $Z.meta4 | grep -o 'https://[^<]*\.zim'          # the mirrors
+    curl -s -o /dev/null -m 10 -r 50000000000-60000000000 -w '%{speed_download}\n' <mirror url>
+
+Then run `MIRROR=<mirror url without the file name> tools/kiwix/setup.sh`. The SHA-256 still comes
+from Kiwix, so a mirror can't swap the file unnoticed. 2026-12-06 from home:
+`https://ny.mirror.driftle.ss/kiwix/zim/wikipedia` was fastest; `dumps.wikimedia.org`,
+`your.org`, `nluug.nl` and `dotsrc.org` ran at 5–11 MB/s.
+`.torrent` links exist too (`<zim url>.torrent`). They would need a torrent client, and one fast
+mirror is already about what the disks and network take.
+
 Re-running `setup.sh` is safe: an interrupted download resumes (`curl -C -`) and finished steps
 are skipped. To move to a newer snapshot:
 `ZIM=wikipedia_en_all_maxi_2027-02 tools/kiwix/setup.sh --service`, then delete the old `.zim`.
 
 The first download (2026-12-06) was started by hand with an equivalent script,
-`/mnt/model-cache/wikipedia-kiwix/download.sh`; `setup.sh` picks up from the same file.
+`/mnt/model-cache/wikipedia-kiwix/download.sh`; `setup.sh` picks up from the same file. After
+27 GB at ~5 MB/s it was resumed from the fast mirror (`MIRROR=… ./download.sh`).
 
 ## Use
 

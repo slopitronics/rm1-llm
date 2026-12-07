@@ -26,6 +26,9 @@ Talks to any OpenAI-compatible `/v1/chat/completions` endpoint. Default target: 
   `system` (+ `follow_up_prompt`), `user` [text, page], `assistant` (answer, text only),
   earlier follow-ups as `user` text, … and last the new `user` turn [text, page view?,
   handwritten question?]. Every image is a 4-bit grey PNG; at most three per request.
+- **LLM-1c [M]** Lookups (`specs/wikipedia.md`, C4): with `[wikipedia] url` set, the body also
+  has `tools` and `tool_choice: auto`. A reply that ends in tool calls is answered by sending the
+  request again, adding the assistant's `tool_calls` and a `tool` message for each.
 - **LLM-2 [U]** URL is `<config.endpoint>` + `/chat/completions`, with no double slash if the endpoint ends in `/`.
 - **LLM-3 [U]** If `config.api_key` is set, send `Authorization: Bearer <key>`; otherwise send no auth header.
 - **LLM-4 [M]** The mock server receives a request whose image decodes to a 4-bit grey PNG of the expected size and whose prompts match config.
@@ -44,6 +47,10 @@ Talks to any OpenAI-compatible `/v1/chat/completions` endpoint. Default target: 
 - **LLM-11 [M]** Connect timeout (default 3 s) → "Can't reach model server" error.
 - **LLM-12 [M]** No first byte of the response within `first_token_timeout` (default 60 s) → timeout error.
 - **LLM-13 [M]** Stream stalls (no bytes for `stall_timeout`, default 30 s) → error, keeping the text received so far.
+- **LLM-13a [M]** With lookups offered, the stall timeout is `[wikipedia] stall_s` (default 120 s). vLLM's tool-call parser can hold back text it might parse as a call. On 2026-12-06 it held a follow-up's whole reply for 30+ s while the Spark kept generating (vLLM log: one request, ~50 tokens/s), and the tablet gave up with "Model server stopped responding".
+- **LLM-13b [U][M]** A tool call that arrives as text in the Qwen3-coder format (`<tool_call>`/`<function=…>`) is never shown. It is run as a lookup if it can be read; otherwise the panel says the lookup couldn't be read.
+- **LLM-13c** Each reply logs one line: how it ended, `finish_reason`, chunk count, time, longest pause, tool calls, held markup. Used to diagnose the next stall.
+- **LLM-17** `max_tokens` (default 4096; was 2048) covers thinking and answer together. Super VL's thinking alone reached ~2,000 tokens on a fixture page, leaving an empty answer cut off with "…". It is the ceiling, not a target: normal answers stop much earlier. It also caps a runaway reply: at ~50 tokens/s, 4096 is ~80 s of the Spark (which runs one request at a time).
 - **LLM-14 [M]** The request runs on its own thread; the caller can cancel it (user dismisses) and the thread stops within 1 s of the next read returning, without blocking the UI. Connection is dropped.
 
 ## Live quality

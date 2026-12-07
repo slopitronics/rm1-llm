@@ -1,4 +1,5 @@
-//! Minimal HTTP/1.1 POST client for streaming responses on the LAN (plain HTTP only).
+//! Minimal HTTP/1.1 client on the LAN (plain HTTP only): a streaming POST for the model, and a
+//! small GET for the Wikipedia server (C4).
 //! Written on std so we control every timeout and can cancel a blocked read
 //! (specs/llm-client.md LLM-11..14).
 
@@ -62,6 +63,8 @@ pub enum HttpError {
     Protocol(String),
     Io(String),
     Cancelled,
+    /// A 3xx answer and its `Location` (followed by `get`).
+    Redirect(String),
 }
 
 impl std::fmt::Display for HttpError {
@@ -74,6 +77,7 @@ impl std::fmt::Display for HttpError {
             HttpError::Protocol(e) => write!(f, "Bad response from server ({e})"),
             HttpError::Io(e) => write!(f, "Connection lost ({e})"),
             HttpError::Cancelled => write!(f, "Cancelled"),
+            HttpError::Redirect(to) => write!(f, "Redirected to {to}"),
         }
     }
 }
@@ -114,16 +118,51 @@ pub fn post_streaming(
     body: &[u8],
     t: Timeouts,
     cancel: &Cancel,
+    on_bytes: impl FnMut(&[u8]) -> bool,
+) -> Result<(), HttpError> {
+    send(url, headers, Some(body), t, cancel, on_bytes)
+}
+
+/// GET a whole body, keeping at most `max` bytes (the rest isn't read), following up to two
+/// redirects on the same server or to another `http://` URL.
+pub fn get(url: &Url, t: Timeouts, cancel: &Cancel, max: usize) -> Result<Vec<u8>, HttpError> {
+    let mut u = url.clone();
+    for _ in 0..3 {
+        let mut out = Vec::new();
+        match send(&u, &[], None, t, cancel, |b| {
+            out.extend_from_slice(&b[..b.len().min(max - out.len())]);
+            out.len() < max
+        }) {
+            Ok(()) => return Ok(out),
+            Err(HttpError::Redirect(to)) if to.starts_with('/') => u.path = to,
+            Err(HttpError::Redirect(to)) => u = Url::parse(&to).map_err(HttpError::Protocol)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(HttpError::Protocol("too many redirects".into()))
+}
+
+/// One request: POST (with a JSON body) or GET (without).
+fn send(
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    t: Timeouts,
+    cancel: &Cancel,
     mut on_bytes: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), HttpError> {
     let stream = connect(url, t.connect)?;
     cancel.attach(&stream);
 
-    let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\n\
-         Accept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
-        url.path, url.host, url.port, body.len()
-    );
+    let mut req = match body {
+        Some(b) => format!(
+            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\n\
+             Accept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+            url.path, url.host, url.port, b.len()
+        ),
+        None => format!("GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n", url.path, url.host, url.port),
+    };
+    let body = body.unwrap_or_default();
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -146,6 +185,7 @@ pub fn post_streaming(
         .ok_or_else(|| br.fail(HttpError::Protocol(format!("bad status line {:?}", line.trim()))))?;
     let mut chunked = false;
     let mut content_length: Option<usize> = None;
+    let mut location: Option<String> = None;
     loop {
         let line = br.line()?;
         let l = line.trim_end();
@@ -158,10 +198,15 @@ pub fn post_streaming(
                 chunked = true;
             } else if k == "content-length" {
                 content_length = v.parse().ok();
+            } else if k == "location" {
+                location = Some(v.to_string());
             }
         }
     }
 
+    if let (300..400, Some(to)) = (status, location) {
+        return Err(HttpError::Redirect(to));
+    }
     if !(200..300).contains(&status) {
         let mut snippet = Vec::new();
         let _ = br.body(chunked, content_length, &mut |b: &[u8]| {

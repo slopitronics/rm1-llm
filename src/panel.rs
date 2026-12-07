@@ -39,6 +39,10 @@ pub struct View {
     pub writing: bool,
     /// CV-17: show the [🗑] button (this page has saved questions).
     pub trash: bool,
+    /// CV-19: show the [↻] button (the visit only opened the saved answers).
+    pub ask: bool,
+    /// C8: show the [?] button (the shown answer's question has saved images).
+    pub question: bool,
 }
 
 impl Panel {
@@ -158,8 +162,9 @@ impl Panel {
         let lh = self.line_height();
         let ascent = self.scaled().ascent();
         let mut baseline = (self.margin + BORDER) as f32 + ascent;
-        // Status line in a lighter grey so it reads as secondary.
-        self.draw_line(&mut img, w, h, left, baseline, &view.status, 96);
+        // Status line in a lighter grey so it reads as secondary; after the [?] button if shown.
+        let status_left = if view.question { left.max((self.margin.min(24) + BORDER + self.icon_size() * 4 / 3) as f32) } else { left };
+        self.draw_line(&mut img, w, h, status_left, baseline, &view.status, 96);
         baseline += lh;
         for line in &view.lines {
             self.draw_line(&mut img, w, h, left, baseline, line, 0);
@@ -168,7 +173,7 @@ impl Panel {
         if view.writing {
             self.draw_writing(&mut img, w, h);
         }
-        for (icon, r) in self.status_buttons(view.pen, view.trash) {
+        for (icon, r) in self.status_buttons(view.pen, view.question, view.ask, view.trash) {
             draw_icon(&mut img, w, r, icon, false);
         }
         img
@@ -221,23 +226,27 @@ impl Panel {
 
     /// UI-13, CV-2, CV-6: buttons in the status row, in panel coordinates: close at the top
     /// right, hide to its left, then the pen (when `pen`), then the bin (when `trash`, CV-17).
-    pub fn status_buttons(&self, pen: bool, trash: bool) -> Vec<(Icon, Rect)> {
+    pub fn status_buttons(&self, pen: bool, question: bool, ask: bool, trash: bool) -> Vec<(Icon, Rect)> {
         let d = self.icon_size();
         let inset = self.margin.min(24) + BORDER;
         let close = Rect { x: self.rect.w - inset - d, y: inset, w: d, h: d };
         let mut out = vec![(Icon::Close, close)];
-        for (icon, on) in [(Icon::Hide, true), (Icon::Pen, pen), (Icon::Trash, trash)] {
+        for (icon, on) in [(Icon::Hide, true), (Icon::Pen, pen), (Icon::Ask, ask), (Icon::Trash, trash)] {
             if on {
                 let x = out.last().unwrap().1.x - d - d / 2;
                 out.push((icon, Rect { x, ..close }));
             }
+        }
+        if question {
+            // C8: at the left, before the "Q2 · …" it belongs to.
+            out.push((Icon::Question, Rect { x: inset, ..close }));
         }
         out
     }
 
     /// Close button (x, y, diameter) in panel coordinates.
     pub fn close_button(&self) -> (u32, u32, u32) {
-        let r = self.status_buttons(false, false)[0].1;
+        let r = self.status_buttons(false, false, false, false)[0].1;
         (r.x, r.y, r.w)
     }
 
@@ -284,6 +293,10 @@ pub enum Icon {
     Pen,
     /// Circled bin: delete this page's saved questions (CV-17).
     Trash,
+    /// Circled arrow (↻): ask about the page again (CV-19).
+    Ask,
+    /// Circled question mark: show the question that was asked (C8).
+    Question,
     /// Text buttons of the writing sub-panel.
     Clear,
     Cancel,
@@ -323,6 +336,30 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
             ((-0.7, -0.45), (-0.5, 1.1)),
             ((0.7, -0.45), (0.5, 1.1)),
             ((-0.5, 1.1), (0.5, 1.1)),
+        ],
+        // An arc almost all the way round, arrowhead at its end pointing on.
+        Icon::Ask => &[
+            ((0.64, -0.64), (0.0, -0.9)),
+            ((0.0, -0.9), (-0.64, -0.64)),
+            ((-0.64, -0.64), (-0.9, 0.0)),
+            ((-0.9, 0.0), (-0.64, 0.64)),
+            ((-0.64, 0.64), (0.0, 0.9)),
+            ((0.0, 0.9), (0.64, 0.64)),
+            ((0.64, 0.64), (0.9, 0.0)),
+            ((0.9, 0.0), (0.9, -0.15)),
+            ((0.9, -0.35), (0.5, 0.05)),
+            ((0.9, -0.35), (1.3, 0.05)),
+        ],
+        // A hook over a stem, and a dot.
+        Icon::Question => &[
+            ((-0.6, -0.5), (-0.4, -0.9)),
+            ((-0.4, -0.9), (0.0, -1.05)),
+            ((0.0, -1.05), (0.4, -0.9)),
+            ((0.4, -0.9), (0.6, -0.5)),
+            ((0.6, -0.5), (0.4, -0.15)),
+            ((0.4, -0.15), (0.0, 0.1)),
+            ((0.0, 0.1), (0.0, 0.45)),
+            ((0.0, 0.95), (0.0, 1.0)),
         ],
         Icon::Clear | Icon::Cancel | Icon::Send => &[],
     };
@@ -458,11 +495,19 @@ mod tests {
         assert_eq!(row_dark(ia.y + 10), 0, "no answer text under the ink area");
         assert!(row_dark(wa.y) > 1000, "rule above the sub-panel");
         // Pen button only when asked for.
-        assert_eq!(p.status_buttons(false, false).len(), 2);
-        assert_eq!(p.status_buttons(true, false)[2].0, Icon::Pen);
-        let all = p.status_buttons(true, true);
+        assert_eq!(p.status_buttons(false, false, false, false).len(), 2);
+        assert_eq!(p.status_buttons(true, false, false, false)[2].0, Icon::Pen);
+        let all = p.status_buttons(true, false, false, true);
         assert_eq!(all.iter().map(|b| b.0).collect::<Vec<_>>(), [Icon::Close, Icon::Hide, Icon::Pen, Icon::Trash]);
         assert!(all[3].1.x > 900, "status row keeps room for text: {:?}", all[3].1);
+        // C8: [?] at the left, the status text after it; the rest still leave room for
+        // "Q12 · your question".
+        let all = p.status_buttons(true, true, true, true);
+        assert_eq!(all.iter().map(|b| b.0).collect::<Vec<_>>(), [Icon::Close, Icon::Hide, Icon::Pen, Icon::Ask, Icon::Trash, Icon::Question]);
+        let q = all[5].1;
+        assert!(q.x < 40 && q.y == all[0].1.y, "{q:?}");
+        let text_left = (p.margin.min(24) + BORDER + p.icon_size() * 4 / 3) as f32;
+        assert!(all[4].1.x as f32 > text_left + p.measure("Q12 · your question") + 20.0, "{:?}", all[4].1);
     }
 
     #[test]

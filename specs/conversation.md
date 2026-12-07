@@ -155,6 +155,29 @@ over 10,000 of them.
   most recently modified `.metadata`. (`.content` also lists page IDs, which could key notebook
   pages robustly if pages get inserted; PDFs and EPUBs use the index.) If the document can't be identified, the
   conversation works as usual but isn't saved, and the status line says `not saved`.
+  - **Bug found 2026-12-07:** opening a document does *not* rewrite its `.metadata`; closing does.
+    So after closing document A and opening B without turning a page, A's file is the newest, and
+    the app keyed B's questions to A. Seen on the tablet: 8 questions on "Concurrent Programming"
+    p.49 were saved as page 1 of a paper closed just before. After a close and reopen, B's file was
+    written and the app correctly saw p.49, with nothing saved there: "the conversation went away".
+    The saved data was moved to the right page by hand; backups are in
+    `/home/root/rm1-llm/conversations-backup-2026-12-07/`.
+  - **Fix (CV-15b, built 2026-12-07; `rm1-llm page` shows what the app sees):**
+    - Which document is open: xochitl's journal (`journalctl -b -u xochitl -o cat`, 0.1 s on the
+      tablet). It is the last `EntityOpen::open: EntityId{X}` not followed by
+      `worker on X now exiting`; if it was followed by one, no document is open.
+    - The page: X's `lastOpenedPage`. xochitl opens a document on that page and rewrites it on page
+      turns (to re-check on the device, with injected turns).
+    - Cross-check: the first `loaded pageId` after the open is the page it opened on (its index in
+      X's `.content` `cPages.pages`).
+    - Page loads alone can't track turns: each turn logs the page that became a neighbour, nothing
+      at the first or last page, and nothing for pages already loaded.
+    - Fall back to the `.metadata` method if the journal can't be read.
+  - **Device check (2026-12-07):** in an 8-page notebook (older `.content` format, a `pages`
+    list), injected right/left button turns rewrote `.metadata` (`lastOpenedPage`) within 3 s
+    each time, and `rm1-llm page` followed: 1 → 2 → 3 → 4 → 3. Opening that notebook logged no
+    `loaded pageId` line (xochitl logs some pages only), so the first page came from
+    `lastOpenedPage`, written when it was last closed: the page it reopens on.
 - **CV-16** Trigger on a page that has a saved conversation: the new question (the fresh screen
   with your new marks) is added to it, status `Q3 · 2 earlier · thinking…`; ← pages back through
   the earlier answers. The earlier turns go to the model as text only (a first question as "You
@@ -168,6 +191,38 @@ over 10,000 of them.
 - **CV-18** Private data: saved conversations contain page images. They stay on the tablet, are
   never committed, and `tools/pull-conversations.sh` (later) copies them to the dev machine for
   backup on request.
+- **CV-19** Open, don't ask, when nothing changed (user, 2026-12-07). Triggering on a page that
+  has a saved conversation first compares the fresh screen with the newest saved `q<n>-page.png`:
+  - **Unchanged** (the usual redraw noise only; `capture::page_changed`: fewer than 4 cells of
+    8×8 px with 6+ pixels at least 4 grey levels apart): nothing is sent. The panel opens on the
+    last saved answer, status `Q<n> · saved`; ← → page through the saved answers (→ stops at the
+    last). Buttons: ✎ (a follow-up), ↻ (ask about the page again, as a first question with the
+    usual "we talked about this page before" note) and 🗑.
+  - The first follow-up of such a visit sends the page too: the earlier turns as text (CV-16),
+    then one user message with "This is the page we talked about (that conversation is above), as
+    it is now.", the page image, the follow-up text and its handwriting. Later follow-ups of the
+    visit keep that message.
+  - xochitl's "Page 14 of 87" label (bottom centre, shown for a while after opening a document
+    or turning a page) is ignored: the bottom 84 px within 200 px of the middle. Found 2026-12-07:
+    after a fresh document load the label was on one copy and not the other, so the page was
+    asked about again. A mark only inside that small area isn't seen as a change (use ↻).
+  - **Changed** (new marks), or no saved page image to compare with: asked at once, as in CV-16.
+  - 🗑 in a reviewing visit with nothing of this visit left asks about the page afresh.
+  - Calibration (real saved pages, 2026-12-07): unchanged pairs were identical or had ~80
+    isolated differing pixels (0 dense cells); a tick gives 7 dense cells, an underline 13, a
+    circle 27, a dot 2 (a lone dot doesn't count as a change).
+- **CV-20** See the question (C8, user 2026-12-07). A [?] button at the left of the status line,
+  before `Q<n> · …` (user, 2026-12-07), shown when the answer on screen
+  has saved question images (not while writing), replaces the page view in the top half with the
+  question as it was sent; the answer stays in the panel, status `Q<n> · your question`:
+  - a first question: the page as sent, with your marks, fitted to the view;
+  - a follow-up: the marked view (if any) above, the handwriting below it (full size, at most
+    40 % of the height; alone, it's centred); each in a thin grey frame.
+  - ← → keep showing the question of whichever answer is shown; an answer without images (none
+    saved) shows the page again.
+  - [?] again, a tap or the pen on the picture (which doesn't mark), ✎, a new question or 🗑
+    bring the page view back.
+  - Images come from memory for a question not yet saved, else from the page's folder.
 - Later: a tool to remove conversations whose document was deleted in xochitl.
 
 ## 5. Input routing

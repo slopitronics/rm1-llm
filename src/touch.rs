@@ -1,7 +1,6 @@
 //! Touch: multitouch (protocol B) tracking, touch→screen mapping, the two-thumb hot-corner
 //! trigger and tap detection (specs/input.md IN-4, IN-5, IN-8). Pure: time is passed in.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub const EV_SYN: u16 = 0;
@@ -99,8 +98,6 @@ pub struct CornerConfig {
     pub height: u32,
     pub corner_px: f32,
     pub hold: Duration,
-    /// Both thumbs must land within this of each other.
-    pub land_window: Duration,
     /// Max drift of each thumb from where it landed.
     pub max_drift: f32,
 }
@@ -112,7 +109,6 @@ impl CornerConfig {
             height,
             corner_px: corner_px as f32,
             hold: Duration::from_secs_f32(hold_s.max(0.1)),
-            land_window: Duration::from_millis(500),
             max_drift: 60.0,
         }
     }
@@ -144,7 +140,6 @@ struct Held {
 /// IN-5: the two-thumb hot-corner trigger.
 pub struct HotCorners {
     cfg: CornerConfig,
-    first_seen: HashMap<i32, Instant>,
     held: Option<Held>,
     /// Contacts that may not start a hold (part of a cancelled or fired hold) until lifted.
     spent: Vec<i32>,
@@ -152,19 +147,27 @@ pub struct HotCorners {
 
 impl HotCorners {
     pub fn new(cfg: CornerConfig) -> Self {
-        HotCorners { cfg, first_seen: HashMap::new(), held: None, spent: Vec::new() }
+        HotCorners { cfg, held: None, spent: Vec::new() }
     }
 
     pub fn is_holding(&self) -> bool {
         self.held.is_some()
     }
 
+    /// IN-5c: the pen is near: no hold may start, a hold in progress is cancelled, and the
+    /// contacts down now (a palm, a resting thumb) must lift before they can start one.
+    pub fn block(&mut self, contacts: &[Contact]) -> Option<CornerEvent> {
+        self.spent.retain(|id| contacts.iter().any(|c| c.id == *id));
+        for c in contacts {
+            if !self.spent.contains(&c.id) {
+                self.spent.push(c.id);
+            }
+        }
+        self.held.take().map(|_| CornerEvent::Cancelled)
+    }
+
     /// Call on every touch frame.
     pub fn update(&mut self, now: Instant, contacts: &[Contact]) -> Option<CornerEvent> {
-        self.first_seen.retain(|id, _| contacts.iter().any(|c| c.id == *id));
-        for c in contacts {
-            self.first_seen.entry(c.id).or_insert(now);
-        }
         self.spent.retain(|id| contacts.iter().any(|c| c.id == *id));
 
         if let Some(h) = self.held {
@@ -190,13 +193,8 @@ impl HotCorners {
         }
         let tl = contacts.iter().find(|c| self.cfg.in_top_left(c));
         let br = contacts.iter().find(|c| self.cfg.in_bottom_right(c));
+        // The thumbs may land in either order, any time apart: the hold starts once both are down.
         let (Some(tl), Some(br)) = (tl, br) else { return None };
-        let (t1, t2) = (self.first_seen[&tl.id], self.first_seen[&br.id]);
-        let gap = if t1 > t2 { t1 - t2 } else { t2 - t1 };
-        if gap > self.cfg.land_window {
-            self.spent.extend([tl.id, br.id]);
-            return None;
-        }
         self.held = Some(Held { tl: (tl.id, tl.x, tl.y), br: (br.id, br.x, br.y), since: now });
         Some(CornerEvent::Started)
     }
@@ -311,15 +309,45 @@ mod tests {
     }
 
     #[test]
-    fn in5_wrong_corners_or_slow_landing_dont_start() {
+    fn in5_wrong_corners_dont_start() {
         let mut h = corners();
         let t0 = Instant::now();
         // Top-right + bottom-left.
         assert_eq!(h.update(t0, &[c(1, 1300.0, 100.0), c(2, 100.0, 1800.0)]), None);
-        // Second thumb lands 800 ms after the first.
+    }
+
+    /// IN-5 (user, 2026-12-07): the thumbs may land seconds apart, in either order; the 3 s
+    /// count starts when the second one lands.
+    #[test]
+    fn in5_thumbs_land_any_time_apart() {
+        for (first, second) in [(c(1, 200.0, 150.0), c(2, 1250.0, 1780.0)), (c(1, 1250.0, 1780.0), c(2, 200.0, 150.0))] {
+            let mut h = corners();
+            let t0 = Instant::now();
+            assert_eq!(h.update(t0, &[first]), None);
+            assert_eq!(h.tick(ms(t0, 2000)), None);
+            assert_eq!(h.update(ms(t0, 2500), &[first, second]), Some(CornerEvent::Started));
+            assert_eq!(h.tick(ms(t0, 5400)), None, "3 s from the second thumb, not the first");
+            assert_eq!(h.tick(ms(t0, 5500)), Some(CornerEvent::Fired));
+        }
+    }
+
+    /// IN-5c: with the pen near, nothing starts, a hold is cancelled, and the contacts down then
+    /// must lift first (a palm resting in a corner while writing).
+    #[test]
+    fn in5c_pen_near_blocks() {
         let mut h = corners();
-        h.update(t0, &[c(1, 200.0, 150.0)]);
-        assert_eq!(h.update(ms(t0, 800), &[c(1, 200.0, 150.0), c(2, 1250.0, 1780.0)]), None);
+        let t0 = Instant::now();
+        let (tl, br) = (c(1, 200.0, 150.0), c(2, 1250.0, 1780.0));
+        assert_eq!(h.update(t0, &[tl, br]), Some(CornerEvent::Started));
+        assert_eq!(h.block(&[tl, br]), Some(CornerEvent::Cancelled));
+        assert_eq!(h.update(ms(t0, 2000), &[tl, br]), None, "still down: spent");
+        // A resting palm (bottom right) while the pen is near; then a thumb top left.
+        let mut h = corners();
+        assert_eq!(h.block(&[br]), None);
+        assert_eq!(h.update(ms(t0, 3000), &[br, tl]), None);
+        // The palm lifts and lands again: now it counts.
+        h.update(ms(t0, 4000), &[tl]);
+        assert_eq!(h.update(ms(t0, 4500), &[tl, c(3, 1250.0, 1780.0)]), Some(CornerEvent::Started));
     }
 
     #[test]

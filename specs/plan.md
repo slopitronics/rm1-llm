@@ -7,6 +7,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] Tablet reachable over SSH with key auth: `root@192.168.1.191` (Wi-Fi).
 - [x] Spark at `192.168.1.5`: vLLM serves `nemotron-omni` (`nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4`, 32K context) on port 8000. Open WebUI on 8080 needs Function Calling = Default (or vLLM tool-call flags) to talk to it; the app doesn't use tools.
 - [x] Build toolchain: cargo-zigbuild + Zig, user-level (`tools/setup-dev.sh`); Docker/`cross` dropped (needs sudo, adds nothing).
+- [x] **Bug CV-15 (2026-12-07), fixed (CV-15b); page turns checked on the tablet 2026-12-07 (8-page notebook, injected button turns 1→2→3→4→3, the app followed each):** the open document is misidentified after opening a document without turning a page, so questions are saved to the wrong page. See `conversation.md` CV-15. Fix proposed (xochitl's journal); data repaired by hand.
 - [x] Auto-update disabled on the tablet (user, 2026-12-06) (no `AutomaticUpdate` key in `xochitl.conf`; `update-engine` and `swupdate` enabled; use Settings → General → Software to turn it off).
 
 ## Phase 0: settle unknowns (read-only on the tablet)
@@ -62,12 +63,27 @@ See `conversation.md`: C0 (spikes) **done** → C1 (page viewer, close only via 
 PDF/EPUB page text alongside the image; "explain like I'm…" levels; per-book glossary notebook. Spec these when we get there.
 
 Ideas raised 2026-12-06, not decided:
-- **Drawings in answers:** the model writes a small SVG (or a plot spec such as `PLOT y = sin(x), x = 0..2π`) and the app renders it in the panel (`resvg`, ~1–2 MB). Models only write text, so a base64 image from the model isn't possible. First step: ask Super VL for SVG on fixture pages and judge the drawings before building anything.
+- **C6: Wikipedia on demand, by handwriting** (user, 2026-12-06; not designed yet). A Wikipedia button on the panel opens the writing area. The handwritten words go to the model on the Spark, which reads them (no keyboard, no OCR on the tablet). Then either:
+  - *ask:* the model answers using a forced lookup (`tool_choice` naming `search_wikipedia`), or
+  - *read:* the matching articles are listed, and a tap shows one as plain text, paged in the panel.
+  The same scribble → query flow could later drive the C5 browser utility.
+- **C7: drawings in answers** (user, 2026-12-06). **Spike 2026-12-06** (`tools/spike_svg.py`, rendered with resvg by `examples/svg2png.rs`):
+  - With a prompt offering one SVG drawing, Super VL drew on 2 of 4 fixture pages: the semaphore code (a three-box flow) and square-integrable (a curve with the area under it shaded, a, b and the integral labelled). It chose not to draw for "who is Peterson?" or the unmarked page.
+  - The drawings are correct and readable in 16 greys. They are also plain: they use the top half of the canvas only, have connecting lines without arrowheads, and one label runs over a box edge.
+  - Cost: 42–66 s instead of 15–45 s (about 1,000 more tokens).
+  - resvg renders a drawing in 70–80 ms on the dev machine. Generic font names must be mapped to Noto Sans, or text is silently dropped.
+  - Not yet: prompt tuning (fill the canvas, arrows, labels fit their boxes); where the drawing shows on the tablet; resvg's size and speed on the tablet. When asked to draw, Super VL replied that it can't embed an SVG and offered to explain how to write one. That's the system prompt talking ("Plain text only"), not a limit of the model, which writes SVG text well. C7 = tell the model the panel can show a drawing, then render it (next item).
+- **CV-19: open on the saved answers when the page hasn't changed** (user, 2026-12-07): built 2026-12-07, deployed; waiting for the user's trial (checklist 33–34).
+- **C8: see the questions you asked** (user, 2026-12-07). **Built 2026-12-07 as CV-20** (`conversation.md`), deployed; waiting for the user's trial (checklist 35). Original proposal: Paging back (←) through a page's conversation shows only the answers; the handwritten questions aren't visible, and several answers didn't start with a `Q:` line, so even the text version is missing. Proposal: a (?) button on each answer page toggles between the answer and that question's images, already saved as `q<n>-question.png` and `q<n>-view.png`: the handwriting in the panel, the marked view in the top half. For a first question it shows the page as sent (`q<n>-page.png`), with your marks.
+- **Drawings in answers (how):** the model writes a small SVG (or a plot spec such as `PLOT y = sin(x), x = 0..2π`) and the app renders it in the panel (`resvg`, ~1–2 MB). Models only write text, so a base64 image from the model isn't possible. First step: ask Super VL for SVG on fixture pages and judge the drawings before building anything.
 - **Looking things up:** decided in principle (user, 2026-12-06): secondary data services run in the homelab, not on the Spark (inference only) and not on the tablet (stays thin). Phases:
   - **C4: local Wikipedia.** `kiwix-serve` with a Kiwix `.zim` (~100 GB with images) on the homelab (3.7 TB ZFS attached to the dev machine). Nothing leaves the network.
   - **C4 status 2026-12-06:** `tools/kiwix/` (setup script, service, guide); `wikipedia_en_all_maxi_2026-08` (119 GB) downloading to `/mnt/model-cache/wikipedia-kiwix/`; kiwix-serve 3.8.2 installed and tried on a sample. The model will look things up "whenever it thinks it helps" (user) via tool calls: a `search` tool (Kiwix full-text search) and an `open` tool (article text).
   - **C5: general web, as a utility for the reader** (user, 2026-12-06): not connected to the model's tool calls, for now. A sandboxed browser service (headless Chromium in a gVisor container, no access to the LAN) plus search (e.g. self-hosted SearXNG), sending pages to the tablet as greyscale images to read in the page view. Search terms leave the network only when the reader uses it.
-  - Design to settle before C4: who runs the tool loop (proposed: the tablet, over plain HTTP on the LAN, keeping the direct connection to vLLM), how the reader asks for a lookup, and a spike that Super VL's tool calls work with images and streaming.
+  - **C4 built 2026-12-06** (`wikipedia.md`):
+    - Spike passed: Super VL makes sensible tool calls with an image and streaming, and only looked something up on the "who?" page.
+    - The tablet runs the tool loop. Unit and mock tests pass, and the full loop ran against the real model and a sample ZIM.
+    - Waiting for the full ZIM download (about 6 h left) and `tools/kiwix/setup.sh --service`. Then set `[wikipedia] url` in the tablet's config, deploy, and the user tries it.
 
 ## Size budget
 

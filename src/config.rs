@@ -47,6 +47,13 @@ where their NEW marks are drawn in grey; black ink on that image is from earlier
 with an image of their handwritten question. Start your answer with one line \
 'Q: <their question as you read it, naming what the grey mark covers>', then answer.";
 
+/// C4 (specs/wikipedia.md WIKI-2): added to the system prompt when lookups are on. Tried on Super
+/// VL with fixture pages (`tools/spike_tools.py`, 2026-12-06): it looked up only the "who?" page.
+pub const DEFAULT_WIKIPEDIA_PROMPT: &str = "You can look things up in an offline copy of Wikipedia \
+with the tools search_wikipedia and open_article. Use them when you are not sure of a fact you need \
+(who someone is, dates, names, details of a result) and the page doesn't say; don't use them for what \
+the page itself explains or for well-known basics. At most two lookups, then answer.";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -67,6 +74,40 @@ pub struct Config {
     pub input: Input,
     pub captures: Captures,
     pub conversations: Conversations,
+    pub wikipedia: Wikipedia,
+}
+
+/// C4 (specs/wikipedia.md): a kiwix-serve on the LAN the model can look things up in.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Wikipedia {
+    /// e.g. `http://192.168.1.25:8090`. Empty: no lookups (the model isn't offered the tools).
+    pub url: String,
+    /// The book (`.zim` file name without `.zim`). Empty: the server's first book.
+    pub book: String,
+    /// Tool calls per answer; later calls are told to answer instead.
+    pub max_lookups: u32,
+    /// How much of an article the model reads.
+    pub article_chars: usize,
+    pub timeout_s: f32,
+    /// LLM-13a: the model stream may go quiet this long while lookups are offered (vLLM holds
+    /// back text it might parse as a tool call). Never shorter than `[timeouts] stall_s`.
+    pub stall_s: f32,
+    pub prompt: String,
+}
+
+impl Default for Wikipedia {
+    fn default() -> Self {
+        Wikipedia {
+            url: String::new(),
+            book: String::new(),
+            max_lookups: 2,
+            article_chars: 4000,
+            timeout_s: 10.0,
+            stall_s: 120.0,
+            prompt: DEFAULT_WIKIPEDIA_PROMPT.into(),
+        }
+    }
 }
 
 /// CV-14, CV-15: where conversations are saved, and where xochitl keeps its documents
@@ -145,7 +186,7 @@ impl Default for Config {
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             user_prompt: DEFAULT_USER_PROMPT.into(),
             follow_up_prompt: DEFAULT_FOLLOW_UP_PROMPT.into(),
-            max_tokens: Some(2048),
+            max_tokens: Some(4096),
             temperature: Some(0.2),
             timeouts: Timeouts::default(),
             request: Request::default(),
@@ -153,6 +194,7 @@ impl Default for Config {
             input: Input::default(),
             captures: Captures::default(),
             conversations: Conversations::default(),
+            wikipedia: Wikipedia::default(),
         }
     }
 }

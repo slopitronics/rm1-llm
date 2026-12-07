@@ -258,3 +258,86 @@ fn cv13_too_many_images_is_rejected_like_vllm() {
     llm::run(&cfg(m.port), &follow_up(7), &Cancel::new(), &mut |e| ev.push(e));
     assert!(matches!(ev.last(), Some(LlmEvent::Error(e)) if e.contains("9 images")), "{ev:?}");
 }
+
+fn wiki_cfg(port: u16) -> Config {
+    let mut c = cfg(port);
+    c.wikipedia.url = format!("http://127.0.0.1:{port}"); // the mock plays kiwix-serve too
+    c
+}
+
+/// WIKI-3/4/7: search, open, answer; tool results go back in the shape vLLM accepts.
+#[test]
+fn wiki3_lookup_loop() {
+    let Some(m) = mock("lookup", &[]) else { return };
+    let ev = run(&wiki_cfg(m.port));
+    assert_eq!(ev.last(), Some(&LlmEvent::Done), "{ev:?}");
+    let looked: Vec<&LlmEvent> = ev.iter().filter(|e| matches!(e, LlmEvent::LookingUp(_))).collect();
+    assert_eq!(looked, [&LlmEvent::LookingUp("Peterson algorithm".into()), &LlmEvent::LookingUp("Peterson's algorithm".into())]);
+    assert_eq!(text(&ev), "Peterson is Gary L. Peterson. Tool said: Peterson's algorithm was formulated by Gary L. Peterson in 1981.\
+                           \n\nWikipedia: Peterson's algorithm");
+    for n in 1..=3 {
+        let saved = std::fs::read_to_string(m.dir.join(format!("req/req{n:03}.json"))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(v["valid"], true, "{saved}");
+        assert!(v["body"]["messages"][0]["content"].as_str().unwrap().contains("offline copy of Wikipedia"));
+    }
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(m.dir.join("req/req002.json")).unwrap()).unwrap();
+    let tool = &v["body"]["messages"][3];
+    assert_eq!(tool["tool_call_id"], "call-a");
+    assert!(tool["content"].as_str().unwrap().starts_with("1. Peterson's algorithm: ...Peterson's algorithm is for mutual exclusion"));
+}
+
+/// WIKI-4: a model that never stops looking things up gets an error, not a hang.
+#[test]
+fn wiki4_lookups_are_capped() {
+    let Some(m) = mock("lookup_forever", &[]) else { return };
+    let ev = run(&wiki_cfg(m.port));
+    assert_eq!(ev.iter().filter(|e| matches!(e, LlmEvent::LookingUp(_))).count(), 2);
+    assert!(matches!(ev.last(), Some(LlmEvent::Error(e)) if e.contains("kept looking")), "{ev:?}");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(m.dir.join("req/req004.json")).unwrap()).unwrap();
+    assert_eq!(v["valid"], true);
+    assert_eq!(v["body"]["messages"].as_array().unwrap().last().unwrap()["content"], "No more lookups: answer now with what you have.");
+}
+
+/// WIKI-3: an unreachable Wikipedia server is a tool result, not an error: the model still answers.
+#[test]
+fn wiki3_unreachable_server_still_answers() {
+    let Some(m) = mock("lookup", &[]) else { return };
+    let mut c = cfg(m.port);
+    c.wikipedia.url = "http://127.0.0.1:9".into(); // nothing listens on the discard port
+    c.wikipedia.timeout_s = 1.0;
+    let ev = run(&c);
+    assert_eq!(ev.last(), Some(&LlmEvent::Done), "{ev:?}");
+    assert!(text(&ev).contains("Tool said: Lookup failed: the Wikipedia server can't be reached"), "{}", text(&ev));
+    assert!(!text(&ev).contains("\n\nWikipedia:"), "nothing was read");
+}
+
+/// LLM-13a/b: with lookups on, a long quiet spell isn't a stall, and a tool call that arrives as
+/// plain markup is run, never shown.
+#[test]
+fn llm13b_unparsed_tool_call_markup_is_run_not_shown() {
+    let Some(m) = mock("lookup_markup", &[]) else { return };
+    let mut c = wiki_cfg(m.port);
+    c.wikipedia.stall_s = 3.0; // the mock is silent 1.5 s; [timeouts] stall_s is 1 s here
+    let ev = run(&c);
+    assert_eq!(ev.last(), Some(&LlmEvent::Done), "{ev:?}");
+    assert!(ev.contains(&LlmEvent::LookingUp("Peterson".into())), "{ev:?}");
+    let t = text(&ev);
+    assert!(t.starts_with("Answer after markup. Tool said: 1. Peterson's algorithm"), "{t}");
+    assert!(!t.contains("<tool_call>"), "{t}");
+    // Without lookups the normal stall timeout applies.
+    let ev = run(&cfg(m.port));
+    assert!(matches!(ev.last(), Some(LlmEvent::Error(e)) if e.contains("stopped responding")), "{ev:?}");
+}
+
+/// WIKI-7: a search alone (no article opened) is named too; a failed lookup never is.
+#[test]
+fn wiki7_search_only_is_named() {
+    let Some(m) = mock("lookup_search_only", &[]) else { return };
+    let ev = run(&wiki_cfg(m.port));
+    assert_eq!(text(&ev), "From the search: Peterson.\n\nWikipedia search: \u{201c}Peterson algorithm\u{201d}");
+    let mut c = cfg(m.port);
+    c.wikipedia.url = "http://127.0.0.1:9".into();
+    c.wikipedia.timeout_s = 1.0;
+    assert_eq!(text(&run(&c)), "From the search: Peterson.");
+}

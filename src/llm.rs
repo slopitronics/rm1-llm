@@ -4,15 +4,18 @@ use crate::capture::{self, Geometry};
 use crate::config::Config;
 use crate::http::{self, Cancel, HttpError, Url};
 use crate::sse::{SseParser, StreamEvent};
+use crate::wiki::{self, Wiki};
 use base64::Engine;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmEvent {
     Thinking,
     Text(String),
     Truncated,
+    /// C4: the model is looking something up (a search query or an article title).
+    LookingUp(String),
     /// Stream finished normally. Always the last event, unless `Error` or cancelled.
     Done,
     /// Something failed; message is one line for the panel. Always the last event.
@@ -100,10 +103,20 @@ impl Request {
 
 /// LLM-1/1a, CV-11: the JSON request body.
 pub fn build_body(cfg: &Config, req: &Request) -> Result<Vec<u8>, String> {
+    let tools = Wiki::new(&cfg.wikipedia).is_some();
+    Ok(body(cfg, &build_messages(cfg, req, tools)?, tools))
+}
+
+/// The messages of a request, system prompt first. `tools`: lookups are on (WIKI-2).
+fn build_messages(cfg: &Config, req: &Request, tools: bool) -> Result<Vec<serde_json::Value>, String> {
     let mut system = cfg.system_prompt.clone();
     if req.follow_up && !cfg.follow_up_prompt.is_empty() {
         system.push_str("\n\n");
         system.push_str(&cfg.follow_up_prompt);
+    }
+    if tools && !cfg.wikipedia.prompt.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(&cfg.wikipedia.prompt);
     }
     let mut messages = vec![serde_json::json!({"role": "system", "content": system})];
     for m in &req.messages {
@@ -128,6 +141,10 @@ pub fn build_body(cfg: &Config, req: &Request) -> Result<Vec<u8>, String> {
             }
         }
     }
+    Ok(messages)
+}
+
+fn body(cfg: &Config, messages: &[serde_json::Value], tools: bool) -> Vec<u8> {
     let mut body = serde_json::json!({"model": cfg.model, "stream": true, "messages": messages});
     let obj = body.as_object_mut().unwrap();
     if let Some(m) = cfg.max_tokens {
@@ -136,26 +153,68 @@ pub fn build_body(cfg: &Config, req: &Request) -> Result<Vec<u8>, String> {
     if let Some(t) = cfg.temperature {
         obj.insert("temperature".into(), serde_json::json!(t));
     }
+    if tools {
+        obj.insert("tools".into(), wiki::tools());
+        obj.insert("tool_choice".into(), "auto".into());
+    }
     for (k, v) in &cfg.request.extra {
         obj.insert(k.clone(), serde_json::to_value(v).unwrap_or(serde_json::Value::Null));
     }
-    Ok(serde_json::to_vec(&body).unwrap())
+    serde_json::to_vec(&body).unwrap()
 }
 
-fn timeouts(cfg: &Config) -> http::Timeouts {
+fn timeouts(cfg: &Config, tools: bool) -> http::Timeouts {
     let d = |s: f32| Duration::from_secs_f32(s.max(0.1));
-    http::Timeouts {
-        connect: d(cfg.timeouts.connect_s),
-        first_byte: d(cfg.timeouts.first_token_s),
-        stall: d(cfg.timeouts.stall_s),
+    let stall = if tools { cfg.timeouts.stall_s.max(cfg.wikipedia.stall_s) } else { cfg.timeouts.stall_s };
+    http::Timeouts { connect: d(cfg.timeouts.connect_s), first_byte: d(cfg.timeouts.first_token_s), stall: d(stall) }
+}
+
+/// LLM-13b: a tool call that vLLM's parser didn't recognise arrives as text in the Qwen3-coder
+/// format (`<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`).
+/// Where it starts in the text, if anywhere.
+fn markup_start(text: &str) -> Option<usize> {
+    ["<tool_call>", "<function="].iter().filter_map(|m| text.find(m)).min()
+}
+
+/// The calls in such text (name, JSON arguments).
+fn parse_markup(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for f in text.split("<function=").skip(1) {
+        let Some((name, rest)) = f.split_once('>') else { continue };
+        let body = rest.split("</function>").next().unwrap_or(rest);
+        let mut args = serde_json::Map::new();
+        for p in body.split("<parameter=").skip(1) {
+            if let Some((k, v)) = p.split_once('>') {
+                let v = v.split("</parameter>").next().unwrap_or(v);
+                args.insert(k.trim().to_string(), v.trim().into());
+            }
+        }
+        out.push((name.trim().to_string(), serde_json::Value::Object(args).to_string()));
     }
+    out
+}
+
+/// A tool call being streamed in (C4).
+#[derive(Default)]
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+}
+
+/// How a streamed reply ended: an answer, or tool calls (with any text sent before them).
+enum Round {
+    Answered,
+    Tools(Vec<Call>, String),
 }
 
 /// Run one request to completion on the current thread, calling `sink` for every event.
-/// Sends nothing more once `cancel` is set.
+/// Sends nothing more once `cancel` is set. With lookups on (C4, specs/wikipedia.md), tool calls
+/// are run here and the request is sent again with their results, until the model answers.
 pub fn run(cfg: &Config, req: &Request, cancel: &Cancel, sink: &mut dyn FnMut(LlmEvent)) {
-    let body = match build_body(cfg, req) {
-        Ok(b) => b,
+    let mut wiki = Wiki::new(&cfg.wikipedia);
+    let mut messages = match build_messages(cfg, req, wiki.is_some()) {
+        Ok(m) => m,
         Err(e) => return sink(LlmEvent::Error(format!("Capture failed: {e}"))),
     };
     if cancel.is_cancelled() {
@@ -168,24 +227,120 @@ pub fn run(cfg: &Config, req: &Request, cancel: &Cancel, sink: &mut dyn FnMut(Ll
         Ok(u) => u.join("chat/completions"),
         Err(e) => return sink(LlmEvent::Error(e)),
     };
+    let mut lookups = 0;
+    let mut sources: Vec<String> = Vec::new();
+    let mut searches: Vec<String> = Vec::new();
+    // WIKI-4: calls past the budget are told to answer; a model that still won't stops here.
+    for _ in 0..cfg.wikipedia.max_lookups + 2 {
+        let body = body(cfg, &messages, wiki.is_some());
+        let (calls, text) = match stream(cfg, &url, &body, wiki.is_some(), cancel, sink) {
+            Some(Round::Tools(calls, text)) => (calls, text),
+            Some(Round::Answered) => {
+                // WIKI-7: where facts came from, kept with the answer: the articles read, else the
+                // searches that found something. Nothing when Wikipedia wasn't used.
+                if !sources.is_empty() {
+                    sink(LlmEvent::Text(format!("\n\nWikipedia: {}", sources.join(" · "))));
+                } else if !searches.is_empty() {
+                    let q: Vec<String> = searches.iter().map(|q| format!("\u{201c}{q}\u{201d}")).collect();
+                    sink(LlmEvent::Text(format!("\n\nWikipedia search: {}", q.join(" · "))));
+                }
+                return sink(LlmEvent::Done);
+            }
+            None => return, // error sent, or cancelled
+        };
+        let Some(w) = wiki.as_mut() else {
+            return sink(LlmEvent::Error("Model asked for a tool that isn't offered".into()));
+        };
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": if text.is_empty() { serde_json::Value::Null } else { text.into() },
+            "tool_calls": calls.iter().map(|c| serde_json::json!({
+                "id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args}})).collect::<Vec<_>>(),
+        }));
+        for c in &calls {
+            let result = if lookups >= cfg.wikipedia.max_lookups {
+                "No more lookups: answer now with what you have.".to_string()
+            } else {
+                lookups += 1;
+                let l = w.call(&c.name, &c.args, cancel);
+                sink(LlmEvent::LookingUp(l.label));
+                if let Some(t) = l.opened.filter(|t| !sources.contains(t)) {
+                    sources.push(t);
+                }
+                if let Some(q) = l.searched.filter(|q| !searches.contains(q)) {
+                    searches.push(q);
+                }
+                l.result
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            messages.push(serde_json::json!({"role": "tool", "tool_call_id": c.id, "content": result}));
+        }
+    }
+    sink(LlmEvent::Error("Model kept looking things up without answering".into()));
+}
+
+/// Send one request and stream its reply into `sink`. None: an error was sent, or cancelled.
+fn stream(cfg: &Config, url: &Url, body: &[u8], tools: bool, cancel: &Cancel, sink: &mut dyn FnMut(LlmEvent)) -> Option<Round> {
     let auth = cfg.api_key.as_ref().map(|k| format!("Bearer {k}"));
     let headers: Vec<(&str, &str)> = auth.iter().map(|a| ("Authorization", a.as_str())).collect();
-
     let mut parser = SseParser::new();
-    let mut got_text = false;
+    let mut text = String::new();
+    let mut calls: Vec<(u64, Call)> = Vec::new();
     let mut failed: Option<String> = None;
-    let result = http::post_streaming(&url, &headers, &body, timeouts(cfg), cancel, |bytes| {
+    // LLM-13b: text from tool-call markup on is held back, never shown.
+    let mut held = String::new();
+    let (t0, mut last, mut longest, mut chunks) = (Instant::now(), Instant::now(), Duration::ZERO, 0usize);
+    let result = http::post_streaming(url, &headers, body, timeouts(cfg, tools), cancel, |bytes| {
+        let now = Instant::now();
+        longest = longest.max(now - last);
+        last = now;
+        chunks += 1;
         for ev in parser.feed(bytes) {
             if cancel.is_cancelled() {
                 return false;
             }
             match ev {
+                StreamEvent::Text(t) if tools => {
+                    if !held.is_empty() {
+                        held.push_str(&t);
+                        continue;
+                    }
+                    let all = text.clone() + &t;
+                    match markup_start(&all) {
+                        Some(i) if i >= text.len() => {
+                            let shown = &all[text.len()..i];
+                            if !shown.is_empty() {
+                                sink(LlmEvent::Text(shown.to_string()));
+                            }
+                            held = all[i..].to_string();
+                            text = all[..i].to_string();
+                        }
+                        _ => {
+                            text = all;
+                            sink(LlmEvent::Text(t));
+                        }
+                    }
+                }
                 StreamEvent::Text(t) => {
-                    got_text = true;
+                    text.push_str(&t);
                     sink(LlmEvent::Text(t));
                 }
                 StreamEvent::Thinking => sink(LlmEvent::Thinking),
                 StreamEvent::Truncated => sink(LlmEvent::Truncated),
+                StreamEvent::ToolCall { index, id, name, args } => {
+                    let pos = calls.iter().position(|(i, _)| *i == index).unwrap_or_else(|| {
+                        calls.push((index, Call::default()));
+                        calls.len() - 1
+                    });
+                    let c = &mut calls[pos].1;
+                    if !id.is_empty() {
+                        c.id = id;
+                    }
+                    c.name.push_str(&name);
+                    c.args.push_str(&args);
+                }
                 StreamEvent::Done => return false,
                 StreamEvent::Error(e) => {
                     failed = Some(e);
@@ -196,15 +351,45 @@ pub fn run(cfg: &Config, req: &Request, cancel: &Cancel, sink: &mut dyn FnMut(Ll
         true
     });
     if cancel.is_cancelled() {
-        return;
+        return None;
     }
+    // LLM-13c: how the reply ended, for the daemon's log.
+    eprintln!(
+        "rm1-llm: reply ended: {:?}, finish {}, {chunks} chunks in {:.1?}, longest pause {:.1?}, {} tool call(s){}",
+        result.as_ref().err(),
+        parser.finish.as_deref().unwrap_or("-"),
+        t0.elapsed(),
+        longest,
+        calls.len(),
+        if held.is_empty() { String::new() } else { format!(", {} chars of tool-call text", held.len()) }
+    );
+    if calls.is_empty() && !held.is_empty() {
+        for (n, (name, args)) in parse_markup(&held).into_iter().enumerate() {
+            calls.push((n as u64, Call { id: format!("markup{n}"), name, args }));
+        }
+    }
+    if calls.is_empty() && !held.is_empty() && text.trim().is_empty() && result.is_ok() {
+        sink(LlmEvent::Error("The model's lookup couldn't be read: try again".into()));
+        return None;
+    }
+    let ended = parser.is_done() || !text.is_empty() || !calls.is_empty();
     match (result, failed) {
         (_, Some(e)) => sink(LlmEvent::Error(e)),
         (Err(HttpError::Cancelled), None) => {}
         (Err(e), None) => sink(LlmEvent::Error(e.to_string())),
-        (Ok(()), None) if parser.is_done() || got_text => sink(LlmEvent::Done),
+        (Ok(()), None) if !calls.is_empty() => {
+            let calls = calls.into_iter().enumerate().map(|(n, (_, mut c))| {
+                if c.id.is_empty() {
+                    c.id = format!("call{n}");
+                }
+                c
+            });
+            return Some(Round::Tools(calls.collect(), text));
+        }
+        (Ok(()), None) if ended => return Some(Round::Answered),
         (Ok(()), None) => sink(LlmEvent::Error("Empty answer from server".into())),
     }
+    None
 }
 
 /// LLM-14: run a request on its own thread. Returns the handle that cancels it.
@@ -268,6 +453,16 @@ mod tests {
         assert_eq!((w, h, px), (2, 2, vec![0, 15, 8, 15]));
     }
 
+    /// LLM-13b: the Qwen3-coder text format, as the model writes it when vLLM doesn't parse it.
+    #[test]
+    fn llm13b_tool_call_markup() {
+        let t = "Let me check.\n<tool_call>\n<function=search_wikipedia>\n<parameter=query>\nLeslie Lamport\n</parameter>\n</function>\n</tool_call>";
+        assert_eq!(markup_start(t), Some(14));
+        assert_eq!(parse_markup(&t[14..]), vec![("search_wikipedia".to_string(), r#"{"query":"Leslie Lamport"}"#.to_string())]);
+        assert_eq!(markup_start("a < b, x<y"), None);
+        assert_eq!(parse_markup("<tool_call><function=open_article"), vec![]);
+    }
+
     #[test]
     fn llm1_body_shape() {
         let body = body_of(&cfg(), &Request::first("Explain.", Image::Png(b"PNG".to_vec())));
@@ -277,7 +472,7 @@ mod tests {
         let user = &body["messages"][1]["content"];
         assert_eq!(user[0]["type"], "text");
         assert_eq!(user[1]["image_url"]["url"], "data:image/png;base64,UE5H");
-        assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(body["max_tokens"], 4096);
     }
 
     #[test]

@@ -9,6 +9,9 @@ pub enum StreamEvent {
     Thinking,
     /// `finish_reason: "length"`: the answer was cut off.
     Truncated,
+    /// A piece of a tool call (C4). OpenAI streams them in fragments: the first carries `id` and
+    /// `name`, later ones more of `args` (JSON text); `index` says which call a piece belongs to.
+    ToolCall { index: u64, id: String, name: String, args: String },
     /// `data: [DONE]`.
     Done,
     /// Malformed data line.
@@ -19,6 +22,8 @@ pub enum StreamEvent {
 pub struct SseParser {
     buf: Vec<u8>,
     done: bool,
+    /// The last `finish_reason` seen (stop, length, tool_calls), for the log.
+    pub finish: Option<String>,
 }
 
 impl SseParser {
@@ -89,6 +94,19 @@ impl SseParser {
         if let Some(text) = field("content") {
             out.push(StreamEvent::Text(text.to_string()));
         }
+        for tc in delta.and_then(|d| d.get("tool_calls")).and_then(|t| t.as_array()).into_iter().flatten() {
+            let s = |v: Option<&serde_json::Value>| v.and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let f = tc.get("function");
+            out.push(StreamEvent::ToolCall {
+                index: tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0),
+                id: s(tc.get("id")),
+                name: s(f.and_then(|f| f.get("name"))),
+                args: s(f.and_then(|f| f.get("arguments"))),
+            });
+        }
+        if let Some(f) = choice.get("finish_reason").and_then(|f| f.as_str()) {
+            self.finish = Some(f.to_string());
+        }
         if choice.get("finish_reason").and_then(|f| f.as_str()) == Some("length") {
             out.push(StreamEvent::Truncated);
         }
@@ -106,6 +124,20 @@ mod tests {
 
     fn feed_all(p: &mut SseParser, s: &str) -> Vec<StreamEvent> {
         p.feed(s.as_bytes())
+    }
+
+    /// The shape vLLM sent for Super VL (qwen3_coder parser) in the C4 spike, 2026-12-06.
+    #[test]
+    fn wiki3_tool_call_fragments() {
+        let mut p = SseParser::new();
+        let s = chunk(r#"{"tool_calls":[{"index":0,"id":"chatcmpl-tool-1","type":"function","function":{"name":"search_wikipedia","arguments":""}}]}"#)
+            + &chunk(r#"{"tool_calls":[{"index":0,"function":{"arguments":"{\"query\": \"Peterson"}}]}"#)
+            + &chunk(r#"{"tool_calls":[{"index":0,"function":{"arguments":"'s algorithm\"}"}}]}"#)
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let ev = feed_all(&mut p, &s);
+        assert_eq!(ev[0], ToolCall { index: 0, id: "chatcmpl-tool-1".into(), name: "search_wikipedia".into(), args: "".into() });
+        assert_eq!(ev[1], ToolCall { index: 0, id: "".into(), name: "".into(), args: "{\"query\": \"Peterson".into() });
+        assert_eq!(ev.len(), 3);
     }
 
     #[test]

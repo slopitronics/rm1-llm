@@ -11,7 +11,8 @@ Plan and specifications for rm1-llm. `CLAUDE.md` holds the core decisions; these
 | [input.md](input.md) | Device discovery, trigger, grab, dismiss (`IN-*`) |
 | [app.md](app.md) | CLI modes, config, lifecycle, errors, service (`APP-*`) |
 | [testing.md](testing.md) | Test levels, mock vLLM, e2e harness, manual checklist |
-| [conversation.md](conversation.md) | Page viewer (pan/zoom), handwritten follow-up questions, saved conversations (`CV-*`); agreed, not built |
+| [conversation.md](conversation.md) | Page viewer (pan/zoom), handwritten follow-up questions, saved conversations (`CV-*`) |
+| [wikipedia.md](wikipedia.md) | C4: the model looks things up in a local Wikipedia via tool calls (`WIKI-*`) |
 
 ## Conventions
 
