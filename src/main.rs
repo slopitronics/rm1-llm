@@ -14,6 +14,8 @@ use rm1_llm::capture::{self, Geometry};
 use rm1_llm::config::{self, Config};
 use rm1_llm::device::{self, EvDev, Fb};
 use rm1_llm::http::Cancel;
+use rm1_llm::ink;
+use rm1_llm::store;
 use rm1_llm::llm::{self, Image, LlmEvent};
 use rm1_llm::panel::{Panel, View};
 use rm1_llm::touch::{self, MtTracker, TouchMap};
@@ -128,7 +130,7 @@ fn cmd_ask(cfg: Config, args: &[String]) -> Res {
     let mut first: Option<Duration> = None;
     let mut thinking = false;
     let mut result = Ok(());
-    llm::run(&cfg, Image::Png(png), &Cancel::new(), &mut |ev| match ev {
+    llm::run(&cfg, &llm::Request::first(&cfg.user_prompt, Image::Png(png)), &Cancel::new(), &mut |ev| match ev {
         LlmEvent::Thinking => {
             if !thinking {
                 eprintln!("[thinking… {:?}]", t0.elapsed());
@@ -182,7 +184,7 @@ fn cmd_show(cfg: Config, args: &[String]) -> Res {
     let r = panel.rect;
     let saved = fb.read_rect(r);
     let t0 = Instant::now();
-    let img = panel.render(&View { status, lines: pages[0].clone() });
+    let img = panel.render(&View { status, lines: pages[0].clone(), ..View::default() });
     let t_render = t0.elapsed();
     fb.write_rect(r, &rm1_llm::app::gray_to_rgb565(&img));
     fb.refresh(r, false);
@@ -286,6 +288,7 @@ fn cmd_devices(cfg: Config, args: &[String]) -> Res {
 
 enum Msg {
     Touch(Vec<touch::Contact>),
+    Pen(ink::PenFrame),
     Key(u16, bool),
     Llm(u64, LlmEvent),
 }
@@ -317,26 +320,31 @@ impl Platform for RealPlatform {
         }
     }
 
-    fn start_request(&mut self, id: u64, image: Image) {
+    fn start_request(&mut self, id: u64, req: llm::Request) {
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let cancel = Cancel::new();
         self.cancels.insert(id, cancel.clone());
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let png = match image {
-                Image::Raw(raw, g) => match capture::raw_to_png(&raw, &g) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = tx.send(Msg::Llm(id, LlmEvent::Error(format!("Capture failed: {e}"))));
-                        return;
-                    }
-                },
-                Image::Png(p) => p,
+            let req = match req.encoded() {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(Msg::Llm(id, LlmEvent::Error(format!("Capture failed: {e}"))));
+                    return;
+                }
             };
-            eprintln!("[{id}] encoded {} bytes in {:?}", png.len(), t0.elapsed());
-            save_capture(&cfg, &png);
-            llm::run(&cfg, Image::Png(png), &cancel, &mut |ev| {
+            // CAP-8: keep the newest message's images (the page, or a view and a question).
+            let newest: Vec<&[u8]> = req.messages.last().into_iter().flat_map(|m| m.parts.iter()).filter_map(|p| match p {
+                llm::Part::Image(Image::Png(png)) => Some(png.as_slice()),
+                _ => None,
+            }).collect();
+            eprintln!("[{id}] {} message(s), {} image(s), newest {:?} bytes, encoded in {:?}",
+                req.messages.len(), req.images().count(), newest.iter().map(|p| p.len()).collect::<Vec<_>>(), t0.elapsed());
+            for png in &newest {
+                save_capture(&cfg, png);
+            }
+            llm::run(&cfg, &req, &cancel, &mut |ev| {
                 if matches!(ev, LlmEvent::Done | LlmEvent::Error(_)) {
                     eprintln!("[{id}] {ev:?} after {:?}", t0.elapsed());
                 }
@@ -350,6 +358,57 @@ impl Platform for RealPlatform {
             c.cancel();
         }
     }
+
+    fn current_page(&mut self) -> Option<store::PageKey> {
+        if self.cfg.conversations.dir.is_empty() {
+            return None;
+        }
+        let t0 = Instant::now();
+        let key = store::current_page(std::path::Path::new(&self.cfg.conversations.xochitl_dir));
+        match &key {
+            Some(k) => eprintln!("rm1-llm: page {} of {} ({}) in {:?}", k.page + 1, k.doc, k.name, t0.elapsed()),
+            None => eprintln!("rm1-llm: open document not found: not saving"),
+        }
+        key
+    }
+
+    fn load_conversation(&mut self, key: &store::PageKey) -> Option<store::Conversation> {
+        let c = store::load(std::path::Path::new(&self.cfg.conversations.dir), key);
+        if let Some(c) = &c {
+            eprintln!("rm1-llm: {} earlier question(s) on this page", c.exchanges.len());
+        }
+        c
+    }
+
+    fn save_conversation(&mut self, key: &store::PageKey, conv: store::Conversation, images: Vec<(String, Image)>) {
+        let root = std::path::PathBuf::from(&self.cfg.conversations.dir);
+        let key = key.clone();
+        std::thread::spawn(move || {
+            let pngs: Result<Vec<(String, Vec<u8>)>, String> = images.into_iter().map(|(n, i)| i.png().map(|p| (n, p))).collect();
+            let r = pngs.map_err(|e| e.to_string()).and_then(|p| store::save(&root, &key, &conv, &p).map_err(|e| e.to_string()));
+            match r {
+                Ok(()) => eprintln!("rm1-llm: saved {} question(s) for page {}", conv.exchanges.len(), key.page + 1),
+                Err(e) => eprintln!("rm1-llm: saving the conversation failed: {e}"),
+            }
+        });
+    }
+
+    fn clear_conversation(&mut self, key: &store::PageKey) {
+        match store::clear(std::path::Path::new(&self.cfg.conversations.dir), key) {
+            Ok(()) => eprintln!("rm1-llm: deleted the saved questions for page {}", key.page + 1),
+            Err(e) => eprintln!("rm1-llm: deleting failed: {e}"),
+        }
+    }
+
+    fn mem_available_kb(&self) -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+        line.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    fn now_unix(&self) -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
 }
 
 /// CAP-8: keep the last N captures for debugging.
@@ -362,7 +421,10 @@ fn save_capture(cfg: &Config, png: &[u8]) {
         return;
     }
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let _ = std::fs::write(dir.join(format!("capture-{secs}.png")), png);
+    // Several images per request: number them so they sort in order and don't overwrite.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) % 1000;
+    let _ = std::fs::write(dir.join(format!("capture-{secs}-{n:03}.png")), png);
     if let Ok(rd) = std::fs::read_dir(dir) {
         let mut files: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
         files.sort();
@@ -380,9 +442,15 @@ fn install_signals() {
     }
 }
 
-fn spawn_reader(mut dev: EvDev, tx: Sender<Msg>, touch_map: Option<TouchMap>) {
+/// What a reader thread turns its device's events into.
+enum Reader {
+    Touch(MtTracker),
+    Pen(ink::PenTracker),
+    Keys,
+}
+
+fn spawn_reader(mut dev: EvDev, tx: Sender<Msg>, mut kind: Reader) {
     std::thread::spawn(move || {
-        let mut mt = touch_map.map(MtTracker::new);
         loop {
             let events = match dev.read() {
                 Ok(e) => e,
@@ -392,14 +460,14 @@ fn spawn_reader(mut dev: EvDev, tx: Sender<Msg>, touch_map: Option<TouchMap>) {
                 }
             };
             for (t, c, v) in events {
-                if let Some(mt) = mt.as_mut() {
-                    if let Some(contacts) = mt.feed(t, c, v) {
-                        if tx.send(Msg::Touch(contacts)).is_err() {
-                            return;
-                        }
-                    }
-                } else if t == touch::EV_KEY && v != 2 {
-                    if tx.send(Msg::Key(c, v == 1)).is_err() {
+                let msg = match &mut kind {
+                    Reader::Touch(mt) => mt.feed(t, c, v).map(Msg::Touch),
+                    // Pen frames come at ~200 Hz; the app batches its refreshes.
+                    Reader::Pen(pen) => pen.feed(t, c, v).map(Msg::Pen),
+                    Reader::Keys => (t == touch::EV_KEY && v != 2).then_some(Msg::Key(c, v == 1)),
+                };
+                if let Some(m) = msg {
+                    if tx.send(m).is_err() {
                         return;
                     }
                 }
@@ -427,13 +495,26 @@ fn run(cfg: Config) -> Res {
     };
     eprintln!("rm1-llm: screen {w}x{h}, touch range {}x{}, endpoint {:?}", map.x_max, map.y_max, cfg.endpoint);
     // For the e2e harness, which taps the buttons.
-    for (icon, r) in panel.status_buttons() {
+    for (icon, r) in panel.status_buttons(true, true).into_iter().chain(panel.write_buttons()) {
         eprintln!("rm1-llm: button {icon:?} at {} {}", r.x + r.w / 2, panel.rect.y + r.y + r.h / 2);
     }
+    let ia = panel.ink_area();
+    eprintln!("rm1-llm: ink area {} {} {} {}", ia.x, panel.rect.y + ia.y, ia.w, ia.h);
 
     let (tx, rx) = mpsc::channel();
-    spawn_reader(touch_dev.try_clone().map_err(|e| e.to_string())?, tx.clone(), Some(map));
-    spawn_reader(keys_dev.try_clone().map_err(|e| e.to_string())?, tx.clone(), None);
+    spawn_reader(touch_dev.try_clone().map_err(|e| e.to_string())?, tx.clone(), Reader::Touch(MtTracker::new(map)));
+    spawn_reader(keys_dev.try_clone().map_err(|e| e.to_string())?, tx.clone(), Reader::Keys);
+    // CV-6..10: the pen writes questions, highlights the page view and is the palm signal.
+    if let Some(p) = &pen_dev {
+        let pen_map = ink::PenMap {
+            x_max: p.abs_max(ink::ABS_X).unwrap_or(20967),
+            y_max: p.abs_max(ink::ABS_Y).unwrap_or(15725),
+            width: w,
+            height: h,
+        };
+        eprintln!("rm1-llm: pen range {}x{}", pen_map.x_max, pen_map.y_max);
+        spawn_reader(p.try_clone().map_err(|e| e.to_string())?, tx.clone(), Reader::Pen(ink::PenTracker::new(pen_map)));
+    }
     install_signals();
 
     let settings = Settings {
@@ -443,6 +524,8 @@ fn run(cfg: Config) -> Res {
         panel_timeout: Duration::from_secs(cfg.ui.panel_timeout_s),
         read_wpm: cfg.ui.auto_scroll_wpm,
         scroll_lines: cfg.ui.scroll_lines,
+        user_prompt: cfg.user_prompt.clone(),
+        model: cfg.model.clone(),
     };
     let platform = RealPlatform { cfg, tx, touch: touch_dev, keys: keys_dev, pen: pen_dev, cancels: HashMap::new() };
     let mut app = App::new(fb, platform, panel, settings);
@@ -453,6 +536,7 @@ fn run(cfg: Config) -> Res {
         match msg {
             Ok(Msg::Touch(c)) => app.on_touch(now, c),
             Ok(Msg::Key(code, down)) => app.on_key(now, code, down),
+            Ok(Msg::Pen(f)) => app.on_pen(now, f),
             Ok(Msg::Llm(id, ev)) => app.on_llm(now, id, ev),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

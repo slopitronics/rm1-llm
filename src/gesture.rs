@@ -57,6 +57,13 @@ impl Gestures {
         }
     }
 
+    /// CV-8: leave this contact out (a palm) until it lifts.
+    pub fn ignore(&mut self, id: i32) {
+        if !self.ignore.contains(&id) {
+            self.ignore.push(id);
+        }
+    }
+
     pub fn update(&mut self, now: Instant, contacts: &[Contact]) -> Vec<Gesture> {
         self.ignore.retain(|id| contacts.iter().any(|c| c.id == *id));
         let live: Vec<&Contact> = contacts.iter().filter(|c| !self.ignore.contains(&c.id)).collect();
@@ -137,7 +144,7 @@ mod tests {
     use super::*;
 
     fn c(id: i32, x: f32, y: f32) -> Contact {
-        Contact { id, x, y }
+        Contact { id, x, y, major: 8 }
     }
     fn ms(t0: Instant, ms: u64) -> Instant {
         t0 + Duration::from_millis(ms)

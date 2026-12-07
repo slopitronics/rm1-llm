@@ -1,0 +1,13 @@
+# User service: local Wikipedia for rm1-llm (plan C4). Installed by tools/kiwix/setup.sh --service,
+# which fills in @TOOLS@ and @ZIM@. Serves http://<this machine>:8090/ on the LAN.
+[Unit]
+Description=kiwix-serve: local Wikipedia (rm1-llm C4)
+After=network-online.target remote-fs.target
+
+[Service]
+ExecStart=@TOOLS@/kiwix-serve --port 8090 --address all --threads 4 --blockexternal @ZIM@
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -12,7 +12,7 @@ Plan, requirements (with IDs like `CAP-3`) and test strategy live in `specs/` �
 
 1. **Image first.** The main input is a 4-bit greyscale PNG of the current screen, sent to a VLM through an OpenAI-compatible `/v1/chat/completions` API (base64 PNG as a `data:image/png;base64,...` `image_url` content part). It captures handwritten marks, figures, equations and layout, in any app. Extracted PDF/EPUB text may later be sent *alongside* the image; it never replaces it.
 2. **Local inference only.** Endpoint is vLLM on the DGX Spark (`http://<SPARK_IP>:8000/v1`). Endpoint, model name, prompts and timeouts live in a TOML config at `/home/root/rm1-llm/config.toml`. Any OpenAI-compatible VLM endpoint must work.
-3. **Direct connection.** The rM1 talks straight to vLLM. Nothing on the Spark beyond `vllm serve`.
+3. **Direct connection.** The rM1 talks straight to vLLM. Nothing on the Spark beyond `vllm serve`: the Spark is for model inference only. Secondary data services (local Wikipedia, a browsing service; plan C4/C5) may run elsewhere in the homelab, never on the Spark and never on the tablet (user, 2026-12-06).
 4. **Thin client.** rM1 = 1 GHz Cortex-A9, 512 MB RAM. It only captures, encodes, sends and draws. All intelligence lives in the model.
 
 ## Models (vLLM on DGX Spark, 128 GB unified memory)
@@ -44,6 +44,7 @@ Plan, requirements (with IDs like `CAP-3`) and test strategy live in `specs/` �
 4. **Display:** panel over the bottom half, word-wrapped, updated as tokens stream. Show "thinking…" first. Throttle refreshes (e-ink is slow; batch tokens, e.g. every few hundred ms or per line).
 5. **Dismiss:** tap, home or power (on release), or 10 min idle → write back the saved pixels under the panel → full refresh → release grabs. Right/left buttons page through long answers.
 6. **Errors:** unreachable endpoint / timeout → one-line message in the panel. Never hang the UI: separate connect timeout (short) from read/stream timeout (longer, reasoning models are slow).
+7. **Follow-ups** (`specs/conversation.md`): pan/zoom the page view in the top half, highlight with the pen, ✎ opens a writing area, the handwriting (and the view, if marked) is sent as the next turn. Touch is ignored while the pen is near; the pen presses buttons.
 
 ## Stack
 
@@ -52,7 +53,7 @@ Plan, requirements (with IDs like `CAP-3`) and test strategy live in `specs/` �
 - **No libremarkable** (decided 2026-12-06): its `Framebuffer` constructor calls `FBIOPUT_VSCREENINFO`, rewriting display settings under xochitl. `src/device.rs` instead only reads screen info, mmaps `/dev/fb0` and sends `MXCFB_SEND_UPDATE` (struct layout as in libremarkable).
 - **No HTTP crate**: `src/http.rs` is a small std-only HTTP/1.1 client, for exact connect/first-byte/stall timeouts and cancelling a blocked read (plain HTTP on the LAN only).
 - Deploy: `tools/deploy.sh` copies binary, unit and `install.sh` to `/home/root/rm1-llm/` (never touches `/etc`). One-time / after each firmware update, on the tablet: `sh /home/root/rm1-llm/install.sh` (copies the unit into `/etc/systemd/system/`, enables, starts; re-run if the unit file changes, `deploy.sh` warns).
-- Size: aim to keep the core small. Actual (2026-12-06): ~1,900 non-test lines, over the original 300–500 budget; the own HTTP client, own fb layer and CLI test modes account for most of it.
+- Size: aim to keep the core small. Actual (2026-12-06, after C2): ~3,800 non-test lines, over the original 300–500 budget; the own HTTP client, own fb layer and CLI test modes account for most of it.
 
 ## Milestones
 
@@ -65,9 +66,9 @@ Plan, requirements (with IDs like `CAP-3`) and test strategy live in `specs/` �
 
 ## Environment
 
-- reMarkable 1: `ASK_DEVELOPER` (Wi-Fi), SSH key auth from the dev machine. Firmware 3.28, glibc 2.39.
-- Dev/build machine: Ubuntu x86_64 at ASK DEVELOPER (`/home/ASK_DEV_USER/rm1-llm`). Claude Code runs here via `claude remote-control`, from a systemd user service in tmux session `rm1`.
-- DGX Spark: `ASK_DEVELOPER`, vLLM on port 8000 (port 8080 is Open WebUI, not used here).
+- reMarkable 1: `192.168.1.191` (Wi-Fi), SSH key auth from the dev machine. Firmware 3.28, glibc 2.39.
+- Dev/build machine: Ubuntu x86_64 at 192.168.1.25 (`/home/syd/rm1-llm`). Claude Code runs here via `claude remote-control`, from a systemd user service in tmux session `rm1`.
+- DGX Spark: `192.168.1.5`, vLLM on port 8000 (port 8080 is Open WebUI, not used here).
 - Tailscale on the network; may be added to the rM1 later for off-LAN use.
 
 ## Working rules

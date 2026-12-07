@@ -39,6 +39,14 @@ Keep it short enough to read on half a screen.";
 
 pub const DEFAULT_USER_PROMPT: &str = "Help me understand this. Be concise.";
 
+/// CV-7, CV-10b: added to the system prompt from the first follow-up question on (tested on Super
+/// VL, 2026-12-06).
+pub const DEFAULT_FOLLOW_UP_PROMPT: &str = "Follow-up questions: the reader may ask more about the same page. \
+A follow-up may come with an image of the part of the page they are looking at (possibly zoomed in), \
+where their NEW marks are drawn in grey; black ink on that image is from earlier. It usually comes \
+with an image of their handwritten question. Start your answer with one line \
+'Q: <their question as you read it, naming what the grey mark covers>', then answer.";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -49,6 +57,8 @@ pub struct Config {
     pub api_key: Option<String>,
     pub system_prompt: String,
     pub user_prompt: String,
+    /// Appended to the system prompt for follow-up questions (CV-7).
+    pub follow_up_prompt: String,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub timeouts: Timeouts,
@@ -56,6 +66,25 @@ pub struct Config {
     pub ui: Ui,
     pub input: Input,
     pub captures: Captures,
+    pub conversations: Conversations,
+}
+
+/// CV-14, CV-15: where conversations are saved, and where xochitl keeps its documents
+/// (read-only). An empty `dir` turns saving off.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Conversations {
+    pub dir: String,
+    pub xochitl_dir: String,
+}
+
+impl Default for Conversations {
+    fn default() -> Self {
+        Conversations {
+            dir: "/home/root/rm1-llm/conversations".into(),
+            xochitl_dir: "/home/root/.local/share/remarkable/xochitl".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,6 +144,7 @@ impl Default for Config {
             api_key: None,
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             user_prompt: DEFAULT_USER_PROMPT.into(),
+            follow_up_prompt: DEFAULT_FOLLOW_UP_PROMPT.into(),
             max_tokens: Some(2048),
             temperature: Some(0.2),
             timeouts: Timeouts::default(),
@@ -122,6 +152,7 @@ impl Default for Config {
             ui: Ui::default(),
             input: Input::default(),
             captures: Captures::default(),
+            conversations: Conversations::default(),
         }
     }
 }

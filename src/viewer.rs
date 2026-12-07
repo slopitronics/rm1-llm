@@ -3,6 +3,17 @@
 
 use crate::capture::Geometry;
 
+/// Grey of an RGB565 pixel, with the same weights as the capture (`capture::rgb565_to_g4`).
+/// xochitl's greys aren't exact (e.g. R18 G33 B16): green alone put some pixels one 4-bit
+/// level off in the page view (seen in e2e, 2026-12-06).
+fn luma8(px: u16) -> u8 {
+    let r5 = ((px >> 11) & 0x1f) as u32;
+    let g6 = ((px >> 5) & 0x3f) as u32;
+    let b5 = (px & 0x1f) as u32;
+    let (r8, g8, b8) = ((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2));
+    ((299 * r8 + 587 * g8 + 114 * b8 + 500) / 1000) as u8
+}
+
 /// The snapshot as 8-bit grey (0 = black, 255 = white), `width × height`, no row padding.
 pub fn snapshot_gray(raw: &[u8], g: &Geometry) -> Vec<u8> {
     let (w, h, stride) = (g.width as usize, g.height as usize, g.stride as usize);
@@ -10,9 +21,7 @@ pub fn snapshot_gray(raw: &[u8], g: &Geometry) -> Vec<u8> {
     for y in 0..h {
         let row = &raw[y * stride..y * stride + w * 2];
         for px in row.chunks_exact(2) {
-            let v = u16::from_le_bytes([px[0], px[1]]);
-            let g6 = ((v >> 5) & 0x3f) as u8; // green has the most bits
-            out.push((g6 << 2) | (g6 >> 4));
+            out.push(luma8(u16::from_le_bytes([px[0], px[1]])));
         }
     }
     out

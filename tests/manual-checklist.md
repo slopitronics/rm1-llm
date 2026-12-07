@@ -25,3 +25,14 @@ Run 1: 2026-12-06, firmware 3.28, by the user. Run 2 (same day, after C1): 1–9
 | 16 | Pinch zooms in and out smoothly enough; double-tap goes back to normal. | CV-3 | |
 | 17 | [v] hides the panel (whole page visible), [^] brings it back with the answer intact. | CV-2 | |
 | 18 | A long answer stays at its start while streaming, then scrolls up a few lines at a time at a comfortable reading pace; right/left stop it and page. | UI-15 | |
+| 19 | Pen alignment: in the writing area, ink appears right under the pen tip, at the edges too. | CV-9 | |
+| 20 | Writing feels responsive enough (ink follows within ~150 ms); the dotted lines stay. | CV-6, CV-9 | |
+| 21 | Resting the hand while writing never pans the page or presses a button. | CV-8 | |
+| 22 | ✎ → write a question → Send (with the pen): a `Q: …` line shows what was read, then the answer. Status reads `Q2`. | CV-6, CV-7 | |
+| 23 | Zoom into something, circle it with the pen (grey after lifting), write a question, Send: the answer is about the circled thing. | CV-10a | |
+| 24 | Left on the first page of an answer shows the previous question's answer; right at its end comes back. | CV-12 | |
+| 25 | Clear wipes the writing and new marks; Cancel closes the writing area; nothing is sent. | CV-6 | |
+| 26 | Ask on a page, close (⊗), leave the document, come back, trigger again: status `Q… · N earlier`, ← shows the earlier answers, and the new answer knows the earlier conversation. | CV-16 | |
+| 27 | Another page of the same book starts a fresh conversation (no bin, no earlier answers). | CV-14 | |
+| 28 | Bin: one tap only asks "Tap the bin again"; two taps delete; triggering on that page again starts fresh. | CV-17 | |
+| 29 | After a reboot, the saved conversation is still there. | CV-14 | |

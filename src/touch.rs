@@ -12,6 +12,7 @@ pub const ABS_MT_SLOT: u16 = 0x2f;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
 pub const ABS_MT_POSITION_Y: u16 = 0x36;
 pub const ABS_MT_TRACKING_ID: u16 = 0x39;
+pub const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
 
 /// One finger on the screen, in screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +20,8 @@ pub struct Contact {
     pub id: i32,
     pub x: f32,
     pub y: f32,
+    /// Contact size (ABS_MT_TOUCH_MAJOR, raw units). rM1: fingers 4–14, palms 24–48 (IN-9).
+    pub major: i32,
 }
 
 /// IN-4: touch panel → screen. Measured on rM1 fw 3.28: both axes reversed.
@@ -43,6 +46,7 @@ struct Slot {
     id: Option<i32>,
     x: i32,
     y: i32,
+    major: i32,
 }
 
 /// Turns raw evdev events into the list of current contacts at each SYN_REPORT.
@@ -69,6 +73,7 @@ impl MtTracker {
             }
             (EV_ABS, ABS_MT_POSITION_X) => self.slots[self.slot].x = value,
             (EV_ABS, ABS_MT_POSITION_Y) => self.slots[self.slot].y = value,
+            (EV_ABS, ABS_MT_TOUCH_MAJOR) => self.slots[self.slot].major = value,
             (EV_SYN, SYN_REPORT) => return Some(self.contacts()),
             _ => {}
         }
@@ -81,7 +86,7 @@ impl MtTracker {
             .filter_map(|s| {
                 s.id.map(|id| {
                     let (x, y) = self.map.to_screen(s.x, s.y);
-                    Contact { id, x, y }
+                    Contact { id, x, y, major: s.major }
                 })
             })
             .collect()
@@ -215,7 +220,7 @@ mod tests {
     const MAP: TouchMap = TouchMap { x_max: 767, y_max: 1023, width: 1404, height: 1872 };
 
     fn c(id: i32, x: f32, y: f32) -> Contact {
-        Contact { id, x, y }
+        Contact { id, x, y, major: 8 }
     }
 
     fn corners() -> HotCorners {

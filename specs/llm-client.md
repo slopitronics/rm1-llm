@@ -22,6 +22,10 @@ Talks to any OpenAI-compatible `/v1/chat/completions` endpoint. Default target: 
   ```
   Optional fields left unset in config are omitted from the body, not sent as `null`.
 - **LLM-1a [U]** `[request.extra]` in config is merged into the top level of the body as-is (e.g. `chat_template_kwargs = { enable_thinking = false }` for Nemotron). This keeps server-specific switches out of the code.
+- **LLM-1b [U][M]** Follow-ups (`specs/conversation.md` CV-11): the same body with more turns:
+  `system` (+ `follow_up_prompt`), `user` [text, page], `assistant` (answer, text only),
+  earlier follow-ups as `user` text, … and last the new `user` turn [text, page view?,
+  handwritten question?]. Every image is a 4-bit grey PNG; at most three per request.
 - **LLM-2 [U]** URL is `<config.endpoint>` + `/chat/completions`, with no double slash if the endpoint ends in `/`.
 - **LLM-3 [U]** If `config.api_key` is set, send `Authorization: Bearer <key>`; otherwise send no auth header.
 - **LLM-4 [M]** The mock server receives a request whose image decodes to a 4-bit grey PNG of the expected size and whose prompts match config.

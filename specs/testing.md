@@ -61,6 +61,10 @@ Steps it can automate:
 - **Full flow** (APP-1, APP-6): start the daemon with a test config pointing at the mock server on the dev host; inject trigger; check the mock received a valid request; capture the screen during streaming and after the stream ends; inject dismiss; then check:
   - the framebuffer is pixel-identical to the pre-trigger capture (UI-12; the fb holds pixel values, so this is exact even though the e-ink panel itself may ghost);
   - grabs are released: `rm1-llm devices --check-grab` tries `EVIOCGRAB` on each device and releases it at once; success means nobody else holds it.
+- **Conversation flow** (`--pen`, CV-6..11): inject a highlight, a written question and a pen
+  tap on [Send] into the Wacom node; check the mock got a valid follow-up (page, view with the
+  grey mark, the question cropped) and the screen is restored exactly. Pen events are injected
+  only while `devices --check-grab` shows the pen held by our daemon, so none reach xochitl.
 - **Error flows:** same, with mock scenarios `http_500`, `stall`, `drop`, and with the mock stopped (unreachable).
 - **Live mode** ([L]): same full flow against the Spark, plus the fixture-page quality check (LLM-15) and latency report.
 

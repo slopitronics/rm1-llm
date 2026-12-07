@@ -3,7 +3,7 @@
 
 use rm1_llm::config::Config;
 use rm1_llm::http::Cancel;
-use rm1_llm::llm::{self, Image, LlmEvent};
+use rm1_llm::llm::{self, Image, LlmEvent, Request};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -68,7 +68,7 @@ fn cfg(port: u16) -> Config {
 
 fn run(c: &Config) -> Vec<LlmEvent> {
     let mut ev = Vec::new();
-    llm::run(c, Image::Png(page_png()), &Cancel::new(), &mut |e| ev.push(e));
+    llm::run(c, &Request::first(&c.user_prompt, Image::Png(page_png())), &Cancel::new(), &mut |e| ev.push(e));
     ev
 }
 
@@ -96,7 +96,7 @@ fn llm4_raw_frame_is_encoded_and_accepted() {
     flate2::read::GzDecoder::new(gz.as_slice()).read_to_end(&mut raw).unwrap();
     let g = rm1_llm::capture::Geometry { width: 1404, height: 1872, stride: 2816, yoffset: 0 };
     let mut ev = Vec::new();
-    llm::run(&cfg(m.port), Image::Raw(raw, g), &Cancel::new(), &mut |e| ev.push(e));
+    llm::run(&cfg(m.port), &Request::first("u", Image::Raw(std::sync::Arc::new(raw), g)), &Cancel::new(), &mut |e| ev.push(e));
     assert_eq!(ev.last(), Some(&LlmEvent::Done), "{ev:?}");
 }
 
@@ -192,7 +192,7 @@ fn llm14_cancel_unblocks_a_stalled_read() {
     let mut c = cfg(m.port);
     c.timeouts.stall_s = 20.0;
     let (tx, rx) = std::sync::mpsc::channel();
-    let cancel = llm::spawn(c, Image::Png(page_png()), move |e| { let _ = tx.send(e); });
+    let cancel = llm::spawn(c.clone(), Request::first(&c.user_prompt, Image::Png(page_png())), move |e| { let _ = tx.send(e); });
     assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), LlmEvent::Text(_)));
     let t = Instant::now();
     cancel.cancel();
@@ -217,4 +217,44 @@ fn stream_without_done_but_with_text_is_done() {
     let Some(m) = mock("no_done", &[]) else { return };
     let ev = run(&cfg(m.port));
     assert_eq!(ev.last(), Some(&LlmEvent::Done), "{ev:?}");
+}
+
+/// CV-11: a follow-up: page, answer, an earlier question as text, its answer, then a view and a
+/// handwritten question as grey images.
+fn follow_up(extra_images: usize) -> Request {
+    use rm1_llm::llm::{Message, Part, Role};
+    let mut r = Request::first("Help me.", Image::Png(page_png()));
+    r.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text("Answer one.".into())] });
+    r.messages.push(Message { role: Role::User, parts: vec![Part::Text("[earlier question]".into())] });
+    r.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text("Answer two.".into())] });
+    let mut parts = vec![Part::Text("The first image is ...".into()), Part::Image(Image::Gray(vec![200; 1404 * 936], 1404, 936))];
+    for _ in 0..extra_images {
+        parts.push(Part::Image(Image::Gray(vec![0; 300 * 60], 300, 60)));
+    }
+    r.messages.push(Message { role: Role::User, parts });
+    r.follow_up = true;
+    r
+}
+
+#[test]
+fn cv11_multi_turn_request_is_valid_and_images_saved() {
+    let Some(m) = mock("ok", &[]) else { return };
+    let mut ev = Vec::new();
+    llm::run(&cfg(m.port), &follow_up(1), &Cancel::new(), &mut |e| ev.push(e));
+    assert_eq!(ev.last(), Some(&LlmEvent::Done), "{ev:?}");
+    let saved = std::fs::read_to_string(m.dir.join("req/req001.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(v["valid"], true, "{saved}");
+    let (w, h, _) = rm1_llm::capture::decode_png_g4(&std::fs::read(m.dir.join("req/req001-2.png")).unwrap()).unwrap();
+    assert_eq!((w, h), (1404, 936), "the page view");
+    let (w, h, _) = rm1_llm::capture::decode_png_g4(&std::fs::read(m.dir.join("req/req001-3.png")).unwrap()).unwrap();
+    assert_eq!((w, h), (300, 60), "the question");
+}
+
+#[test]
+fn cv13_too_many_images_is_rejected_like_vllm() {
+    let Some(m) = mock("ok", &[]) else { return };
+    let mut ev = Vec::new();
+    llm::run(&cfg(m.port), &follow_up(7), &Cancel::new(), &mut |e| ev.push(e));
+    assert!(matches!(ev.last(), Some(LlmEvent::Error(e)) if e.contains("9 images")), "{ev:?}");
 }

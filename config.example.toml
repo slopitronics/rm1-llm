@@ -6,6 +6,7 @@ model = "nemotron-super-vl"                # vLLM --served-model-name ("nemotron
 # api_key = ""                             # sent as "Authorization: Bearer ..." if set
 # system_prompt = "..."                    # see src/config.rs for the default
 # user_prompt = "Help me understand this. Be concise."
+# follow_up_prompt = "..."                 # added for handwritten follow-ups; see src/config.rs
 max_tokens = 2048
 temperature = 0.2
 
@@ -39,3 +40,7 @@ pen_name = "Wacom I2C Digitizer"
 [captures]
 keep = 0               # keep the last N captured PNGs for debugging
 dir = "/home/root/rm1-llm/captures"
+
+[conversations]       # saved questions and answers per document page (specs/conversation.md CV-14)
+dir = "/home/root/rm1-llm/conversations"   # "" turns saving off
+xochitl_dir = "/home/root/.local/share/remarkable/xochitl"   # read only: finds the open document and page
