@@ -79,6 +79,9 @@ Everything that can be tested without a tablet is a plain library module; only `
 | `text.rs` | markdown cleanup, word wrap, pages | unit tests (fake fixed-width font) |
 | `panel.rs` | draws the panel into memory with the tablet's font | unit tests (pixel checks) |
 | `touch.rs` | multitouch tracking, hot corners, taps | unit tests (replayed touch sequences) |
+| `drawing.rs` | finds the model's SVG and renders it (resvg) | unit tests |
+| `wiki.rs` | kiwix-serve client: search, suggestions, article text and pictures | unit + mock-server tests |
+| `reader.rs` | lays out Wikipedia results and articles for the panel | unit tests |
 | `app.rs` | the state machine tying it all together | unit tests with a fake screen |
 | `device.rs` | `/dev/fb0` and `/dev/input` | device e2e only |
 | `main.rs` | command line and the daemon loop | device e2e only |

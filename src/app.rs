@@ -5,7 +5,7 @@ use crate::capture::Geometry;
 use crate::gesture::{Gesture, Gestures};
 use crate::ink::{self, PenFrame};
 use crate::llm::{Image, LlmEvent, Message, Part, Request, Role};
-use crate::panel::{Icon, Panel, Rect, View, changed_rows, draw_icon};
+use crate::panel::{Drawing, Icon, Panel, Rect, View, changed_rows, draw_icon};
 use crate::store::{Conversation, PageKey, SavedExchange};
 use crate::text;
 use crate::touch::{Contact, CornerConfig, CornerEvent, HotCorners};
@@ -49,6 +49,8 @@ pub trait Platform {
     fn clear_conversation(&mut self, key: &PageKey);
     /// CV-19: a saved image (PNG) of this page's conversation.
     fn load_image(&mut self, key: &PageKey, name: &str) -> Option<Vec<u8>>;
+    /// C6: search or read Wikipedia; the outcome comes back through `App::on_wiki`.
+    fn wiki(&mut self, id: u64, job: crate::reader::Job);
     /// Wall clock, Unix seconds (saved with each answer).
     fn now_unix(&self) -> u64;
     /// MemAvailable in kB, if known.
@@ -68,6 +70,8 @@ pub struct Settings {
     pub user_prompt: String,
     /// Saved with each answer.
     pub model: String,
+    /// C6: a Wikipedia server is configured (offer [W]).
+    pub wiki: bool,
 }
 
 /// CV-4: page-view redraws while a finger moves, at most this often.
@@ -94,6 +98,21 @@ pub const FOLLOW_UP_BOTH: &str = "The first image is the part of the page I'm lo
 pub const FOLLOW_UP_INK: &str = "My follow-up question is handwritten in this image.";
 pub const FOLLOW_UP_MARKS: &str = "The image is the part of the page I'm looking at, with my new marks in grey. Explain what I marked.";
 /// CV-16: added to the first question when the page has saved questions from earlier.
+/// The handwritten question: just the writing, with a margin, black on white (clipped to the
+/// writing area `ir`).
+fn ink_image(strokes: &[Vec<(f32, f32)>], ir: Rect, w: u32, h: u32) -> Option<Image> {
+    ink::strokes_bbox(strokes, INK_PAD, w, h).map(|(x, y, bw, bh)| {
+        let r = Rect { x, y, w: bw, h: bh };
+        let r = Rect { x: r.x.max(ir.x), y: r.y.max(ir.y), ..r };
+        let r = Rect { w: r.w.min(ir.x + ir.w - r.x), h: r.h.min(ir.y + ir.h - r.y), ..r };
+        let mut img = vec![255u8; r.area()];
+        for s in strokes {
+            ink::draw_stroke(&mut img, r.w, s, (r.x as f32, r.y as f32), INK_W, 0);
+        }
+        Image::Gray(img, r.w, r.h)
+    })
+}
+
 /// C8: one image of a question, grey 0..=255; `writing` = the handwriting (else the picture).
 struct QImage {
     writing: bool,
@@ -242,6 +261,31 @@ struct Stroke {
     pts: Vec<(f32, f32)>,
 }
 
+/// C6: Wikipedia over the conversation (specs/wikipedia.md WIKI-10..).
+struct WikiState {
+    stage: Stage,
+    /// The request or job whose outcome is awaited (others are stale).
+    id: u64,
+    /// The model's reading of the handwriting, as it streams.
+    words: String,
+    query: String,
+    hits: Vec<crate::wiki::Hit>,
+    layout: crate::reader::Layout,
+    top: usize,
+    /// The panel was maximised before (put back on leaving).
+    was_max: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Stage {
+    Reading,
+    Searching,
+    Results,
+    Opening(String),
+    Article(String),
+    Failed(String),
+}
+
 struct Active {
     id: u64,
     answer: String,
@@ -286,6 +330,14 @@ struct Active {
     ghosts: bool,
     /// What the page view shows now (grey, view-sized), live marks included.
     view_img: Option<Vec<u8>>,
+    /// C6: the writing area is for Wikipedia search words; Wikipedia is shown over the answer.
+    wiki_writing: bool,
+    wiki: Option<WikiState>,
+    /// C7: the panel covers the whole screen; it was maximised for this answer's drawing once
+    /// (so restoring sticks); the last drawing rendered (its SVG and image).
+    max: bool,
+    auto_maxed: bool,
+    drawing: Option<(String, Arc<Drawing>)>,
     /// C8: the page view shows the shown answer's question instead (its saved images, grey),
     /// loaded for that answer (`viewing`).
     show_q: bool,
@@ -494,6 +546,69 @@ impl<S: Screen, P: Platform> App<S, P> {
         !a.review || a.exchanges.len() > a.loaded || !a.done || !a.answer.trim().is_empty()
     }
 
+    /// The buttons' flags for the status line (the rest of the View left empty).
+    fn flags(&self, a: &Active) -> View {
+        if a.wiki.is_some() {
+            return View { reading: true, ..View::default() };
+        }
+        View {
+            pen: Self::can_ask(a),
+            question: Self::has_question(a),
+            ask: !Self::has_current(a) && !a.writing,
+            trash: Self::show_trash(a),
+            max: (!a.writing).then_some(a.max),
+            wiki: self.settings.wiki && Self::can_ask(a) && !a.writing,
+            ..View::default()
+        }
+    }
+
+    /// The answer on screen: an earlier one (CV-12) or the current one.
+    fn shown_answer(a: &Active) -> &str {
+        match a.viewing.and_then(|i| a.exchanges.get(i)) {
+            Some(ex) => &ex.answer,
+            None => &a.answer,
+        }
+    }
+
+    /// C7: maximise the panel (whole screen) or put it back over the lower half.
+    fn set_max(&mut self, on: bool) {
+        let Some(a) = self.active.as_mut() else { return };
+        if a.max == on {
+            return;
+        }
+        a.max = on;
+        self.panel.set_full(on);
+        a.shown = None;
+        a.dirty = true;
+        a.last_draw = None;
+        if !on {
+            // The page view comes back in the top half.
+            a.view_dirty = true;
+            a.last_view_draw = None;
+            a.ghosts = true;
+        }
+    }
+
+    /// C7: render the shown answer's drawing if it's complete and not rendered yet.
+    fn ensure_drawing(&mut self) {
+        let Some(a) = self.active.as_ref() else { return };
+        if !a.max {
+            return;
+        }
+        let crate::drawing::Svg::Complete(svg) = crate::drawing::split(Self::shown_answer(a)).1 else { return };
+        if a.drawing.as_ref().is_some_and(|(s, _)| *s == svg) {
+            return;
+        }
+        let t0 = Instant::now();
+        let r = self.panel.render_drawing(&svg);
+        eprintln!("rm1-llm: drawing rendered in {:?}{}", t0.elapsed(), r.as_ref().err().map_or(String::new(), |e| format!(": {e}")));
+        let d = r.unwrap_or_else(|_| {
+            let (w, h) = self.panel.drawing_size();
+            Drawing { w, h, grey: vec![255; (w * h) as usize] }
+        });
+        self.active.as_mut().unwrap().drawing = Some((svg, Arc::new(d)));
+    }
+
     /// C8: names of the images that went with the shown answer's question.
     fn question_names(a: &Active) -> &[String] {
         match a.viewing {
@@ -564,7 +679,7 @@ impl<S: Screen, P: Platform> App<S, P> {
             return vec![(Icon::Close, close), (Icon::Show, show)];
         }
         let p = self.panel.rect;
-        let mut out = self.panel.status_buttons(Self::can_ask(a), Self::has_question(a), !Self::has_current(a) && !a.writing, Self::show_trash(a));
+        let mut out = self.panel.status_buttons(&self.flags(a));
         if a.writing {
             out.extend(self.panel.write_buttons());
         }
@@ -575,8 +690,27 @@ impl<S: Screen, P: Platform> App<S, P> {
         let Some(a) = self.active.as_mut() else { return };
         match icon {
             Icon::Close => self.dismiss(),
-            Icon::Hide => self.set_hidden(true),
+            Icon::Hide => {
+                self.set_max(false);
+                self.set_hidden(true);
+            }
             Icon::Show => self.set_hidden(false),
+            Icon::Wiki => {
+                if Self::can_ask(a) {
+                    self.set_max(false);
+                    let a = self.active.as_mut().unwrap();
+                    Self::hide_question(a);
+                    a.writing = true;
+                    a.wiki_writing = true;
+                    a.auto = false;
+                    a.ink.clear();
+                    a.dirty = true;
+                    a.last_draw = None;
+                }
+            }
+            Icon::Back => self.wiki_back(),
+            Icon::Max => self.set_max(true),
+            Icon::Restore => self.set_max(false),
             Icon::Question => {
                 if a.show_q {
                     Self::hide_question(a);
@@ -591,6 +725,9 @@ impl<S: Screen, P: Platform> App<S, P> {
             }
             Icon::Pen => {
                 if Self::can_ask(a) {
+                    // Writing needs the page view for marks.
+                    self.set_max(false);
+                    let a = self.active.as_mut().unwrap();
                     Self::hide_question(a);
                     a.writing = true;
                     a.auto = false;
@@ -608,10 +745,12 @@ impl<S: Screen, P: Platform> App<S, P> {
                 }
                 if icon == Icon::Cancel {
                     a.writing = false;
+                    a.wiki_writing = false;
                 }
                 a.dirty = true;
                 a.last_draw = None;
             }
+            Icon::Send if a.wiki_writing => self.wiki_send(),
             Icon::Send => self.send(now),
             Icon::Ask => self.ask_page(now),
             Icon::Trash => {
@@ -656,7 +795,7 @@ impl<S: Screen, P: Platform> App<S, P> {
         let text = |t: String| vec![Part::Text(t)];
         for ex in &a.exchanges[..a.loaded] {
             messages.push(Message { role: Role::User, parts: text(ex.earlier_question()) });
-            messages.push(Message { role: Role::Assistant, parts: text(ex.answer.clone()) });
+            messages.push(Message { role: Role::Assistant, parts: text(crate::drawing::for_history(&ex.answer)) });
         }
         let intro = if a.review { REVIEW_PAGE.to_string() } else { self.first_prompt(a) };
         let mut page = Some(vec![Part::Text(intro), Part::Image(Image::Raw(a.raw.clone(), a.geom))]);
@@ -666,12 +805,12 @@ impl<S: Screen, P: Platform> App<S, P> {
                 parts.push(Part::Text(q.clone()));
             }
             messages.push(Message { role: Role::User, parts });
-            messages.push(Message { role: Role::Assistant, parts: text(ex.answer.clone()) });
+            messages.push(Message { role: Role::Assistant, parts: text(crate::drawing::for_history(&ex.answer)) });
         }
         let mut parts = if a.review { page.take().unwrap_or_default() } else { Vec::new() };
         parts.extend(new);
         messages.push(Message { role: Role::User, parts });
-        Request { follow_up: messages.len() > 1, messages }
+        Request { follow_up: messages.len() > 1, messages, read_words: false }
     }
 
     /// CV-19: ask about the page as a first question (the ↻ button of a reviewing visit).
@@ -681,6 +820,7 @@ impl<S: Screen, P: Platform> App<S, P> {
             return;
         }
         a.review = false;
+        a.auto_maxed = false;
         Self::hide_question(a);
         let id = self.next_id;
         self.next_id += 1;
@@ -739,13 +879,16 @@ impl<S: Screen, P: Platform> App<S, P> {
         let Some(a) = self.active.as_ref() else { return };
         let hidden = a.hidden;
         let vr = self.view_rect(hidden);
-        let in_view = |x: f32, y: f32| contains(&Rect { x: vr.x + 20, y: vr.y + 20, w: vr.w - 40, h: vr.h - 40 }, x, y, 0.0);
+        let max = a.max;
+        let in_view = |x: f32, y: f32| !max && vr.h > 40 && contains(&Rect { x: vr.x + 20, y: vr.y + 20, w: vr.w - 40, h: vr.h - 40 }, x, y, 0.0);
         match ev {
             Gesture::Tap { x, y } => {
                 // Generous hit area: buttons are small targets for a finger.
                 let hit = self.buttons(a).into_iter().find(|(_, r)| contains(r, x, y, 20.0)).map(|(i, _)| i);
                 if let Some(icon) = hit {
                     self.press(now, icon);
+                } else if self.wiki_tap(y) {
+                    self.redraw_if_due(now);
                 } else if in_view(x, y) {
                     // C8: a tap on the question picture brings the page back.
                     Self::hide_question(self.active.as_mut().unwrap());
@@ -846,8 +989,15 @@ impl<S: Screen, P: Platform> App<S, P> {
         let a = self.active.as_ref().unwrap();
         let vr = self.view_rect(a.hidden);
         let button = self.buttons(a).into_iter().find(|(_, r)| contains(r, p.0, p.1, 10.0)).map(|(i, _)| i);
+        let reading_results = a.wiki.as_ref().is_some_and(|w| w.stage == Stage::Results);
         let target = if let Some(icon) = button {
             Target::Button(icon)
+        } else if reading_results {
+            // C6: the pen picks a result too.
+            if self.wiki_tap(p.1) {
+                self.redraw_if_due(now);
+            }
+            Target::Nothing
         } else if a.writing && !a.hidden && contains(&self.ink_rect(), p.0, p.1, 0.0) {
             Target::Ink
         } else if contains(&vr, p.0, p.1, 0.0) && a.show_q {
@@ -975,6 +1125,95 @@ impl<S: Screen, P: Platform> App<S, P> {
     }
 
     /// CV-7, CV-10a, CV-11: send the handwritten question (and the view, if marked).
+    /// C6 (WIKI-10): the handwriting goes to the model to be read as search words.
+    fn wiki_send(&mut self) {
+        let (w, h) = self.screen.size();
+        let ir = self.ink_rect();
+        let a = self.active.as_ref().unwrap();
+        let Some(img) = ink_image(&a.ink, ir, w, h) else { return };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.platform.start_request(id, crate::llm::Request::read_words(img));
+        let a = self.active.as_mut().unwrap();
+        a.writing = false;
+        a.wiki_writing = false;
+        a.ink.clear();
+        let was_max = a.max;
+        a.wiki = Some(WikiState { stage: Stage::Reading, id, words: String::new(), query: String::new(), hits: Vec::new(), layout: Default::default(), top: 0, was_max });
+        a.max = false; // so set_max redraws everything
+        self.set_max(true);
+    }
+
+    /// C6: back from an article to the results; from anything else, back to the answer.
+    fn wiki_back(&mut self) {
+        let lpp = self.panel.lines_per_page();
+        let Some(a) = self.active.as_mut() else { return };
+        let Some(w) = a.wiki.as_mut() else { return };
+        if matches!(w.stage, Stage::Article(_) | Stage::Opening(_)) && !w.hits.is_empty() {
+            w.stage = Stage::Results;
+            w.layout = crate::reader::results(&w.hits, &self.panel, lpp);
+            w.top = 0;
+            w.id = u64::MAX; // an article still loading is no longer wanted
+        } else {
+            if w.stage == Stage::Reading {
+                self.platform.cancel_request(w.id);
+            }
+            let was_max = w.was_max;
+            a.wiki = None;
+            a.max = true; // so set_max redraws everything
+            self.set_max(was_max);
+        }
+        let a = self.active.as_mut().unwrap();
+        a.shown = None;
+        a.dirty = true;
+        a.last_draw = None;
+    }
+
+    /// C6: a search or an article arrived.
+    pub fn on_wiki(&mut self, now: Instant, id: u64, outcome: crate::reader::Outcome) {
+        use crate::reader::Outcome;
+        let lpp = self.panel.lines_per_page();
+        let Some(a) = self.active.as_mut() else { return };
+        let Some(w) = a.wiki.as_mut().filter(|w| w.id == id) else { return };
+        match outcome {
+            Outcome::Hits(h) if h.is_empty() => w.stage = Stage::Failed(format!("Wikipedia: nothing found for \u{201c}{}\u{201d}", w.query)),
+            Outcome::Hits(h) => {
+                w.layout = crate::reader::results(&h, &self.panel, lpp);
+                w.hits = h;
+                w.stage = Stage::Results;
+                w.top = 0;
+            }
+            Outcome::Article(art) => {
+                w.layout = crate::reader::article(&art, &self.panel, lpp);
+                w.stage = Stage::Article(art.title);
+                w.top = 0;
+            }
+            Outcome::Failed(e) => w.stage = Stage::Failed(e),
+        }
+        a.dirty = true;
+        a.last_draw = None;
+        self.redraw_if_due(now);
+    }
+
+    /// C6: a tap (finger or pen) at screen row `y` while results are shown opens that article.
+    fn wiki_tap(&mut self, y: f32) -> bool {
+        let pr = self.panel.rect;
+        let Some(line) = (y >= pr.y as f32).then(|| self.panel.line_at(y as u32 - pr.y)).flatten() else { return false };
+        let id = self.next_id;
+        let Some(a) = self.active.as_mut() else { return false };
+        let Some(w) = a.wiki.as_mut().filter(|w| w.stage == Stage::Results) else { return false };
+        let Some(i) = w.layout.targets.get(w.top + line).copied().flatten() else { return false };
+        let h = &w.hits[i];
+        let job = crate::reader::Job::Read { path: h.path.clone(), title: h.title.clone() };
+        w.stage = Stage::Opening(h.title.clone());
+        w.id = id;
+        a.dirty = true;
+        a.last_draw = None;
+        self.next_id += 1;
+        self.platform.wiki(id, job);
+        true
+    }
+
     fn send(&mut self, now: Instant) {
         let (w, h) = self.screen.size();
         let ir = self.ink_rect();
@@ -983,17 +1222,7 @@ impl<S: Screen, P: Platform> App<S, P> {
             return;
         }
         let vr = self.view_rect(a.hidden);
-        // The question: just the writing, with a margin, black on white.
-        let question = ink::strokes_bbox(&a.ink, INK_PAD, w, h).map(|(x, y, bw, bh)| {
-            let r = Rect { x, y, w: bw, h: bh };
-            let r = Rect { x: r.x.max(ir.x), y: r.y.max(ir.y), ..r };
-            let r = Rect { w: r.w.min(ir.x + ir.w - r.x), h: r.h.min(ir.y + ir.h - r.y), ..r };
-            let mut img = vec![255u8; r.area()];
-            for s in &a.ink {
-                ink::draw_stroke(&mut img, r.w, s, (r.x as f32, r.y as f32), INK_W, 0);
-            }
-            Image::Gray(img, r.w, r.h)
-        });
+        let question = ink_image(&a.ink, ir, w, h);
         let view = (!a.marks.is_empty()).then(|| {
             self.ensure_gray();
             let a = self.active.as_ref().unwrap();
@@ -1045,6 +1274,7 @@ impl<S: Screen, P: Platform> App<S, P> {
         a.auto = self.settings.read_wpm > 0.0;
         a.next_scroll = None;
         a.viewing = None;
+        a.auto_maxed = false;
         Self::hide_question(a);
         a.writing = false;
         a.ink.clear();
@@ -1116,7 +1346,8 @@ impl<S: Screen, P: Platform> App<S, P> {
         let Some(a) = self.active.as_ref() else { return };
         // Not under a highlight being drawn: it isn't in `marks` yet and would be wiped.
         let marking = a.stroke.as_ref().is_some_and(|s| s.target == Target::Mark) && a.view_img.is_some();
-        if !a.view_dirty || marking {
+        // C7: maximised, the panel covers the view; it's drawn when the panel goes back.
+        if !a.view_dirty || marking || a.max {
             return;
         }
         if a.moving && a.last_view_draw.is_some_and(|t| now.duration_since(t) < VIEW_INTERVAL) {
@@ -1158,10 +1389,31 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// Lines per page for the current layout.
     fn lpp(&self, a: &Active) -> usize {
-        if a.writing { self.panel.lines_per_page_writing() } else { self.panel.lines_per_page() }
+        if a.writing {
+            self.panel.lines_per_page_writing()
+        } else if a.wiki.is_some() {
+            self.panel.lines_per_page()
+        } else if a.max && matches!(crate::drawing::split(Self::shown_answer(a)).1, crate::drawing::Svg::Complete(_)) {
+            self.panel.lines_per_page_drawing() // C7: under the drawing
+        } else {
+            self.panel.lines_per_page()
+        }
     }
 
     pub fn on_key(&mut self, now: Instant, code: u16, down: bool) {
+        let lpp = self.panel.lines_per_page();
+        if let Some(w) = self.active.as_mut().and_then(|a| a.wiki.as_mut()) {
+            // C6: page through results or the article.
+            if down && (code == KEY_RIGHT || code == KEY_LEFT) {
+                let n = w.layout.lines.len();
+                w.top = if code == KEY_RIGHT { if w.top + lpp < n { w.top + lpp } else { w.top } } else { w.top.saturating_sub(lpp) };
+                let a = self.active.as_mut().unwrap();
+                a.dirty = true;
+                a.last_draw = None;
+                self.redraw_if_due(now);
+                return;
+            }
+        }
         let Some(a) = self.active.as_ref() else { return };
         match (code, down) {
             (KEY_RIGHT | KEY_LEFT, true) => {
@@ -1215,6 +1467,28 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     pub fn on_llm(&mut self, now: Instant, id: u64, ev: LlmEvent) {
         let Some(a) = self.active.as_mut() else { return };
+        // C6: the reading of Wikipedia search words.
+        if let Some(w) = a.wiki.as_mut().filter(|w| w.id == id && w.stage == Stage::Reading) {
+            match ev {
+                LlmEvent::Text(t) => w.words.push_str(&t),
+                LlmEvent::Done => match crate::reader::search_words(&w.words) {
+                    Some(q) => {
+                        eprintln!("rm1-llm: Wikipedia search {q:?}");
+                        w.query = q.clone();
+                        w.stage = Stage::Searching;
+                        w.id = self.next_id;
+                        self.next_id += 1;
+                        self.platform.wiki(w.id, crate::reader::Job::Find(q));
+                    }
+                    None => w.stage = Stage::Failed("Couldn't read that: try W again, writing more clearly".into()),
+                },
+                LlmEvent::Error(e) => w.stage = Stage::Failed(e),
+                _ => {}
+            }
+            a.dirty = true;
+            self.redraw_if_due(now);
+            return;
+        }
         if a.id != id {
             return; // a cancelled request
         }
@@ -1223,6 +1497,11 @@ impl<S: Screen, P: Platform> App<S, P> {
             LlmEvent::Text(t) => {
                 a.answer.push_str(&t);
                 a.dirty = a.dirty || a.viewing.is_none();
+                // C7: a drawing is coming: give it the whole screen (once per answer).
+                if !a.auto_maxed && a.viewing.is_none() && !a.hidden && !a.writing && a.answer.contains("<svg") {
+                    a.auto_maxed = true;
+                    self.set_max(true);
+                }
             }
             LlmEvent::Truncated => a.truncated = true,
             LlmEvent::LookingUp(what) => {
@@ -1284,6 +1563,7 @@ impl<S: Screen, P: Platform> App<S, P> {
         if !a.done {
             self.platform.cancel_request(a.id);
         }
+        self.panel.set_full(false);
         let (w, h) = self.screen.size();
         // UI-12: put back the screen as it was when the thumbs landed, row by row (no copy).
         for y in 0..h {
@@ -1396,6 +1676,11 @@ impl<S: Screen, P: Platform> App<S, P> {
             cur_images: vec![(page_name.clone(), Image::Raw(raw.clone(), geom))],
             show_q: false,
             q_imgs: None,
+            max: false,
+            auto_maxed: false,
+            drawing: None,
+            wiki_writing: false,
+            wiki: None,
             cur_names: vec![page_name],
             trash_armed: None,
             notice: None,
@@ -1429,10 +1714,18 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// The answer shown (the current one, or an earlier one, CV-12), wrapped.
     fn wrapped(&self, a: &Active, viewing: Option<usize>) -> Vec<String> {
-        let mut body = match viewing.and_then(|i| a.exchanges.get(i)) {
-            Some(ex) => text::clean_markdown(&ex.answer),
-            None => text::clean_markdown(a.answer.trim_start()),
+        let answer = match viewing.and_then(|i| a.exchanges.get(i)) {
+            Some(ex) => ex.answer.as_str(),
+            None => a.answer.trim_start(),
         };
+        // C7: the drawing is shown above the text (maximised), or mentioned.
+        let (answer, svg) = crate::drawing::split(answer);
+        let note = match svg {
+            crate::drawing::Svg::Partial => "[drawing…]\n",
+            crate::drawing::Svg::Complete(_) if !a.max => "[A drawing: maximise the panel to see it.]\n",
+            _ => "",
+        };
+        let mut body = format!("{note}{}", text::clean_markdown(&answer));
         if a.truncated && viewing.is_none() {
             body.push('…');
         }
@@ -1441,6 +1734,9 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// The panel content, and the first line shown (clamped).
     fn make_view(&self, a: &Active) -> (View, usize) {
+        if let Some(w) = &a.wiki {
+            return (self.wiki_view(a, w), w.top);
+        }
         let lines = self.wrapped(a, a.viewing);
         let lpp = self.lpp(a);
         let top = a.top.min(lines.len().saturating_sub(lpp));
@@ -1481,6 +1777,9 @@ impl<S: Screen, P: Platform> App<S, P> {
         if a.show_q {
             status = "your question".into(); // C8
         }
+        if a.wiki_writing {
+            status = "Wikipedia: write what to look up".into(); // C6
+        }
         if let Some((n, _)) = &a.notice {
             status = n.clone();
         }
@@ -1494,14 +1793,41 @@ impl<S: Screen, P: Platform> App<S, P> {
         if current && a.error.is_some() && a.answer.trim().is_empty() {
             shown.clear();
         }
-        (View { status, lines: shown, pen: Self::can_ask(a), writing: a.writing, trash: Self::show_trash(a), ask: !Self::has_current(a) && !a.writing, question: Self::has_question(a) }, top)
+        // C7: the drawing above the text, when maximised and it's the shown answer's.
+        let drawing = match (&a.drawing, crate::drawing::split(Self::shown_answer(a)).1) {
+            (Some((svg, d)), crate::drawing::Svg::Complete(s)) if a.max && *svg == s => Some(d.clone()),
+            _ => None,
+        };
+        (View { status, lines: shown, writing: a.writing, drawing, ..self.flags(a) }, top)
+    }
+
+    /// C6: what the panel shows while in Wikipedia.
+    fn wiki_view(&self, a: &Active, w: &WikiState) -> View {
+        let lpp = self.panel.lines_per_page();
+        let n = w.layout.lines.len();
+        let pages = n.div_ceil(lpp).max(1);
+        let page = if pages > 1 { format!(" · page {}/{pages}", w.top / lpp + 1) } else { String::new() };
+        let quoted = |q: &str| format!("\u{201c}{q}\u{201d}");
+        let status = match &w.stage {
+            Stage::Reading => "Wikipedia: reading your writing…".to_string(),
+            Stage::Searching => format!("Wikipedia: {}…", quoted(&w.query)),
+            Stage::Results => format!("Wikipedia: {}{page}", quoted(&w.query)),
+            Stage::Opening(t) => format!("Wikipedia: opening {t}…"),
+            Stage::Article(t) => format!("{t}{page}"),
+            Stage::Failed(e) => e.clone(),
+        };
+        let shown = matches!(w.stage, Stage::Results | Stage::Article(_));
+        let end = (w.top + lpp).min(n);
+        let lines = if shown { w.layout.lines[w.top.min(end)..end].to_vec() } else { Vec::new() };
+        let figures = if shown { w.layout.figures.iter().filter(|(i, _)| (w.top..end).contains(i)).map(|(i, d)| (i - w.top, d.clone())).collect() } else { Vec::new() };
+        View { status, lines, figures, ..self.flags(a) }
     }
 
     /// UI-15: scroll the answer at reading pace: once the first page is full, wait as long as it
     /// takes to read it, then move `scroll_lines` up, waiting as long as the new lines take.
     fn auto_scroll(&mut self, now: Instant) {
         let Some(a) = self.active.as_ref() else { return };
-        if !a.auto || a.viewing.is_some() || a.next_scroll.is_some_and(|t| now < t) {
+        if !a.auto || a.viewing.is_some() || a.wiki.is_some() || a.next_scroll.is_some_and(|t| now < t) {
             return;
         }
         let lines = self.wrapped(a, None);
@@ -1540,6 +1866,8 @@ impl<S: Screen, P: Platform> App<S, P> {
                 return;
             }
         }
+        self.ensure_drawing();
+        let a = self.active.as_ref().unwrap();
         let (view, top) = self.make_view(a);
         let mut img = self.panel.render(&view);
         let r = self.panel.rect;
@@ -1645,6 +1973,8 @@ pub(crate) mod fakes {
         pub images: std::collections::HashMap<String, Vec<u8>>,
         /// Keep saved images in `images`, as PNG, like the tablet (C8).
         pub keep_images: bool,
+        /// C6: Wikipedia jobs asked for.
+        pub wiki_jobs: Vec<(u64, crate::reader::Job)>,
         pub mem_kb: Option<u64>,
         pub cancelled: Vec<u64>,
         pub grab_log: Vec<&'static str>,
@@ -1704,6 +2034,9 @@ pub(crate) mod fakes {
         fn load_image(&mut self, _key: &PageKey, name: &str) -> Option<Vec<u8>> {
             self.images.get(name).cloned()
         }
+        fn wiki(&mut self, id: u64, job: crate::reader::Job) {
+            self.wiki_jobs.push((id, job));
+        }
         fn mem_available_kb(&self) -> Option<u64> {
             self.mem_kb
         }
@@ -1731,6 +2064,7 @@ mod tests {
             scroll_lines: 3,
             user_prompt: "Help me.".into(),
             model: "test-model".into(),
+            wiki: true,
         };
         let platform = FakePlatform { page: Some(page_key(26)), ..FakePlatform::default() };
         App::new(FakeScreen::new(W, H), platform, panel, settings)
@@ -1797,6 +2131,189 @@ mod tests {
         let mut a = app();
         a.on_pen(t0, PenFrame { in_range: true, down: false, x: 700.0, y: 900.0 });
         trigger(&mut a, at(t0, 2500));
+    }
+
+    const DRAWN: &str = "Marked: \"lock\".\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1300 800\"><rect x=\"100\" y=\"100\" width=\"400\" height=\"200\" fill=\"none\" stroke=\"black\" stroke-width=\"6\"/></svg>\nThe box is the lock.";
+
+    /// C7: a drawing in the answer maximises the panel (once), shows above the text, and is
+    /// left out of the text; restoring gives the page view back and mentions the drawing;
+    /// later turns get a note instead of the SVG; ✎ and dismiss put the panel back.
+    #[test]
+    fn c7_drawing_maximises_the_panel() {
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        let id = a.active.as_ref().unwrap().id;
+        let (head, tail) = DRAWN.split_at(DRAWN.find("<rect").unwrap());
+        a.on_llm(t, id, LlmEvent::Text(head.into()));
+        assert!(a.panel.is_full(), "maximised as soon as the drawing starts");
+        let v = a.view().unwrap();
+        assert_eq!(v.lines, ["[drawing…]", "Marked: \"lock\"."]);
+        assert_eq!(v.max, Some(true));
+        a.on_llm(t, id, LlmEvent::Text(tail.into()));
+        a.on_llm(t + Duration::from_secs(1), id, LlmEvent::Done);
+        let v = a.view().unwrap();
+        assert_eq!(v.lines, ["Marked: \"lock\".", "The box is the lock."]);
+        let d = v.drawing.expect("drawn");
+        assert_eq!((d.w, d.h), a.panel.drawing_size());
+        assert!(d.grey.iter().any(|&p| p < 60), "the box");
+        // The whole screen was drawn as the panel.
+        assert!(a.screen.refreshes.iter().any(|(r, _)| *r == Rect { x: 0, y: 0, w: W, h: H }));
+        // Restore: half panel, a note instead of the drawing, the page view redrawn.
+        let refreshes = a.screen.refreshes.len();
+        let b = button(&a, Icon::Restore);
+        tap(&mut a, t + Duration::from_secs(2), b);
+        a.redraw_view(t + Duration::from_secs(2));
+        assert!(!a.panel.is_full());
+        let v = a.view().unwrap();
+        assert_eq!(v.lines[0], "[A drawing: maximise the panel to see it.]");
+        assert!(v.drawing.is_none());
+        let vr = a.view_rect(false);
+        assert!(a.screen.refreshes[refreshes..].iter().any(|(r, _)| *r == vr), "page view back");
+        // More text doesn't maximise again (the reader chose).
+        a.on_llm(t, id, LlmEvent::Text(" More.".into()));
+        assert!(!a.panel.is_full());
+        // Maximise by hand; then ✎ puts the panel back for writing.
+        let b = button(&a, Icon::Max);
+        tap(&mut a, t + Duration::from_secs(3), b);
+        assert!(a.panel.is_full());
+        let b = button(&a, Icon::Pen);
+        tap(&mut a, t + Duration::from_secs(4), b);
+        assert!(!a.panel.is_full() && a.active.as_ref().unwrap().writing);
+        // The follow-up's history has a note, not the SVG.
+        let ir = a.ink_rect();
+        let y = (ir.y + 60) as f32;
+        let t = write(&mut a, t + Duration::from_secs(5), (300.0, y), (600.0, y));
+        let b = button(&a, Icon::Send);
+        pen_tap(&mut a, t, b);
+        let (_, req) = a.platform.requests.last().unwrap();
+        let hist = texts(&req.messages[1]).join("");
+        assert!(hist.starts_with("[I drew a diagram here.]") && !hist.contains("<svg"), "{hist}");
+        // Maximised, then dismissed: the next trigger starts with the half panel.
+        let b = button(&a, Icon::Max);
+        pen_tap(&mut a, t + Duration::from_secs(1), b);
+        assert!(a.panel.is_full());
+        a.dismiss();
+        assert!(!a.panel.is_full());
+    }
+
+    /// C7: maximised without a drawing, the text has the whole screen.
+    #[test]
+    fn c7_maximise_gives_more_lines() {
+        let mut a = app();
+        let t = trigger(&mut a, Instant::now());
+        let long = (1..=80).map(|i| format!("Line {i}.")).collect::<Vec<_>>().join("\n");
+        answer(&mut a, t, &long);
+        let half = a.view().unwrap().lines.len();
+        let b = button(&a, Icon::Max);
+        tap(&mut a, t + Duration::from_secs(1), b);
+        let full = a.view().unwrap().lines.len();
+        assert!(full > 2 * half - 2, "{half} → {full}");
+        // Taps where the page view was don't pan anything (it's covered).
+        let pos = a.active.as_ref().unwrap().pos;
+        drag(&mut a, t + Duration::from_secs(2), (700.0, 400.0), (500.0, 300.0), 5);
+        assert_eq!(a.active.as_ref().unwrap().pos, pos);
+    }
+
+    /// C6 (WIKI-10..13): W → write → the model reads the words → results → tap one → the
+    /// article, paged, with its pictures → back to the results → back to the answer.
+    #[test]
+    fn wiki10_lookup_by_handwriting() {
+        use crate::reader::{Job, Outcome};
+        use crate::wiki::{Article, Block, Hit, Picture};
+        let mut a = app();
+        let t0 = Instant::now();
+        let t = trigger(&mut a, t0);
+        answer(&mut a, t, "Marked: \"Lamport\".\nA computer scientist.");
+        assert!(a.view().unwrap().wiki);
+        let b = button(&a, Icon::Wiki);
+        tap(&mut a, t + Duration::from_secs(1), b);
+        assert_eq!(a.view().unwrap().status, "Wikipedia: write what to look up");
+        assert!(!a.view().unwrap().wiki, "no [W] while writing");
+        let ir = a.ink_rect();
+        let y = (ir.y + 60) as f32;
+        let t = write(&mut a, t + Duration::from_secs(2), (300.0, y), (600.0, y));
+        let asked = a.platform.requests.len();
+        let b = button(&a, Icon::Send);
+        let t = pen_tap(&mut a, t, b);
+        assert_eq!(a.platform.requests.len(), asked + 1);
+        let (id, req) = a.platform.requests.last().unwrap();
+        let id = *id;
+        assert!(req.read_words && req.images().count() == 1);
+        assert!(a.panel.is_full(), "Wikipedia uses the whole screen");
+        let v = a.view().unwrap();
+        assert_eq!(v.status, "Wikipedia: reading your writing…");
+        assert!(v.reading && !v.pen && v.max.is_none());
+        a.on_llm(t, id, LlmEvent::Text("\"Leslie Lamport\"".into()));
+        a.on_llm(t, id, LlmEvent::Done);
+        let (jid, job) = a.platform.wiki_jobs.last().unwrap().clone();
+        assert_eq!(job, Job::Find("Leslie Lamport".into()));
+        assert_eq!(a.view().unwrap().status, "Wikipedia: \u{201c}Leslie Lamport\u{201d}…");
+        let hit = |t: &str| Hit { title: t.into(), path: format!("/content/b/{t}"), snippet: format!("About {t}.") };
+        a.on_wiki(t, jid, Outcome::Hits(vec![hit("Leslie Lamport"), hit("TLA+")]));
+        let v = a.view().unwrap();
+        assert_eq!(v.status, "Wikipedia: \u{201c}Leslie Lamport\u{201d}");
+        assert_eq!(v.lines[..4], ["\u{1}Leslie Lamport", "About Leslie Lamport.", "", "\u{1}TLA+"]);
+        // The pen on the second result's snippet line opens it.
+        let pr = a.panel.rect;
+        let lh = a.panel.line_height();
+        let row = |i: usize| pr.y as f32 + (40 + 2) as f32 + lh * (i as f32 + 1.5);
+        let t = pen_tap(&mut a, t + Duration::from_secs(1), (400.0, row(4)));
+        let (jid, job) = a.platform.wiki_jobs.last().unwrap().clone();
+        assert_eq!(job, Job::Read { path: "/content/b/TLA+".into(), title: "TLA+".into() });
+        assert_eq!(a.view().unwrap().status, "Wikipedia: opening TLA+…");
+        let paras: Vec<Block> = (0..60).map(|i| Block::Para(format!("Paragraph {i}."))).collect();
+        let mut blocks = vec![Block::Picture(Picture { w: 250, h: 200, grey: vec![0; 250 * 200], caption: "A diagram".into() })];
+        blocks.extend(paras);
+        a.on_wiki(t, jid, Outcome::Article(Article { title: "TLA+".into(), blocks }));
+        let v = a.view().unwrap();
+        assert!(v.status.starts_with("TLA+ · page 1/"), "{}", v.status);
+        assert_eq!(v.figures.len(), 1);
+        assert_eq!(v.figures[0].0, 0);
+        a.on_key(t + Duration::from_secs(1), KEY_RIGHT, true);
+        let v = a.view().unwrap();
+        assert!(v.status.starts_with("TLA+ · page 2/"), "{}", v.status);
+        assert!(v.figures.is_empty());
+        // Back: the results; back again: the answer, panel as it was.
+        let b = button(&a, Icon::Back);
+        pen_tap(&mut a, t + Duration::from_secs(2), b);
+        assert_eq!(a.view().unwrap().lines[0], "\u{1}Leslie Lamport");
+        let b = button(&a, Icon::Back);
+        pen_tap(&mut a, t + Duration::from_secs(3), b);
+        assert!(!a.panel.is_full());
+        let v = a.view().unwrap();
+        assert_eq!(v.lines, ["Marked: \"Lamport\".", "A computer scientist."]);
+        assert!(v.wiki && v.pen);
+        assert_eq!(a.platform.requests.len(), asked + 1, "nothing asked of the model about the page");
+    }
+
+    /// WIKI-10: unreadable writing, and a search finding nothing, say so; back returns.
+    #[test]
+    fn wiki10_unreadable_or_nothing_found() {
+        use crate::reader::Outcome;
+        let mut a = app();
+        let t = trigger(&mut a, Instant::now());
+        answer(&mut a, t, "An answer.");
+        for (reply, outcome, status) in [("?", None, "Couldn't read that: try W again, writing more clearly"), ("Zzyzx", Some(Outcome::Hits(vec![])), "Wikipedia: nothing found for \u{201c}Zzyzx\u{201d}")] {
+            let b = button(&a, Icon::Wiki);
+            pen_tap(&mut a, t + Duration::from_secs(1), b);
+            let ir = a.ink_rect();
+            let y = (ir.y + 60) as f32;
+            let t = write(&mut a, t + Duration::from_secs(2), (300.0, y), (600.0, y));
+            let b = button(&a, Icon::Send);
+            let t = pen_tap(&mut a, t, b);
+            let id = a.platform.requests.last().unwrap().0;
+            a.on_llm(t, id, LlmEvent::Text(reply.into()));
+            a.on_llm(t, id, LlmEvent::Done);
+            if let Some(o) = outcome {
+                let jid = a.platform.wiki_jobs.last().unwrap().0;
+                a.on_wiki(t, jid, o);
+            }
+            assert_eq!(a.view().unwrap().status, status);
+            let b = button(&a, Icon::Back);
+            pen_tap(&mut a, t + Duration::from_secs(1), b);
+            assert_eq!(a.view().unwrap().lines, ["An answer."]);
+        }
     }
 
     #[test]

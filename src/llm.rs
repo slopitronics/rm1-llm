@@ -68,6 +68,8 @@ pub struct Message {
 pub struct Request {
     pub messages: Vec<Message>,
     pub follow_up: bool,
+    /// C6 (WIKI-10): not a question: read handwritten search words (`Config::for_reading_words`).
+    pub read_words: bool,
 }
 
 impl Request {
@@ -76,7 +78,13 @@ impl Request {
         Request {
             messages: vec![Message { role: Role::User, parts: vec![Part::Text(user_prompt.into()), Part::Image(page)] }],
             follow_up: false,
+            read_words: false,
         }
+    }
+
+    /// C6 (WIKI-10): read the handwriting in `img` as Wikipedia search words.
+    pub fn read_words(img: Image) -> Request {
+        Request { messages: vec![Message { role: Role::User, parts: vec![Part::Image(img)] }], follow_up: false, read_words: true }
     }
 
     pub fn images(&self) -> impl Iterator<Item = &Image> {
@@ -103,6 +111,13 @@ impl Request {
 
 /// LLM-1/1a, CV-11: the JSON request body.
 pub fn build_body(cfg: &Config, req: &Request) -> Result<Vec<u8>, String> {
+    let words;
+    let cfg = if req.read_words {
+        words = cfg.for_reading_words();
+        &words
+    } else {
+        cfg
+    };
     let tools = Wiki::new(&cfg.wikipedia).is_some();
     Ok(body(cfg, &build_messages(cfg, req, tools)?, tools))
 }
@@ -113,6 +128,10 @@ fn build_messages(cfg: &Config, req: &Request, tools: bool) -> Result<Vec<serde_
     if req.follow_up && !cfg.follow_up_prompt.is_empty() {
         system.push_str("\n\n");
         system.push_str(&cfg.follow_up_prompt);
+    }
+    if cfg.drawing.enabled && !cfg.drawing.prompt.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(&cfg.drawing.prompt);
     }
     if tools && !cfg.wikipedia.prompt.is_empty() {
         system.push_str("\n\n");
@@ -148,6 +167,8 @@ fn body(cfg: &Config, messages: &[serde_json::Value], tools: bool) -> Vec<u8> {
     let mut body = serde_json::json!({"model": cfg.model, "stream": true, "messages": messages});
     let obj = body.as_object_mut().unwrap();
     if let Some(m) = cfg.max_tokens {
+        // C7: room for thinking, a drawing and the text.
+        let m = if cfg.drawing.enabled { m.max(cfg.drawing.max_tokens) } else { m };
         obj.insert("max_tokens".into(), m.into());
     }
     if let Some(t) = cfg.temperature {
@@ -212,6 +233,13 @@ enum Round {
 /// Sends nothing more once `cancel` is set. With lookups on (C4, specs/wikipedia.md), tool calls
 /// are run here and the request is sent again with their results, until the model answers.
 pub fn run(cfg: &Config, req: &Request, cancel: &Cancel, sink: &mut dyn FnMut(LlmEvent)) {
+    let words;
+    let cfg = if req.read_words {
+        words = cfg.for_reading_words();
+        &words
+    } else {
+        cfg
+    };
     let mut wiki = Wiki::new(&cfg.wikipedia);
     let mut messages = match build_messages(cfg, req, wiki.is_some()) {
         Ok(m) => m,
@@ -472,7 +500,27 @@ mod tests {
         let user = &body["messages"][1]["content"];
         assert_eq!(user[0]["type"], "text");
         assert_eq!(user[1]["image_url"]["url"], "data:image/png;base64,UE5H");
-        assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["max_tokens"], 8192, "drawings on");
+        let mut c = cfg();
+        c.drawing.enabled = false;
+        assert_eq!(body_of(&c, &Request::first("Explain.", Image::Png(b"PNG".to_vec())))["max_tokens"], 4096);
+        assert!(!body_of(&c, &Request::first("E", Image::Png(b"P".to_vec())))["messages"][0]["content"].as_str().unwrap().contains("<svg"));
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("<svg"), "drawing prompt");
+    }
+
+    /// WIKI-10: reading search words: its own short prompt, no tools, no drawing, no thinking,
+    /// a few tokens.
+    #[test]
+    fn wiki10_read_words_request() {
+        let mut c = cfg();
+        c.wikipedia.url = "http://127.0.0.1:9".into();
+        c.request.extra.insert("chat_template_kwargs".into(), toml::Value::Table(toml::toml! { enable_thinking = true }));
+        let body: serde_json::Value = serde_json::from_slice(&build_body(&c, &Request::read_words(Image::Png(b"PNG".to_vec()))).unwrap()).unwrap();
+        assert_eq!(body["messages"][0]["content"], crate::config::READ_WORDS_PROMPT);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+        assert!(body.get("tools").is_none());
+        assert_eq!(body["max_tokens"], 64);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
     }
 
     #[test]

@@ -35,7 +35,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 fn usage() -> ! {
     eprintln!(
         "usage: rm1-llm [--config PATH] [run | capture OUT.png | capture --from-raw DUMP --width W \
-         --height H --stride S OUT.png | ask IN.png | show TEXT|- [--seconds N] | devices [--check-grab] | wiki search|open TEXT | page]"
+         --height H --stride S OUT.png | ask IN.png | show TEXT|- [--seconds N] | devices [--check-grab] | wiki search|open|read TEXT | page | svg IN.svg OUT.png [W H]]"
     );
     std::process::exit(2);
 }
@@ -68,6 +68,7 @@ fn main() {
         "spike-pan" => cmd_spike_pan(),
         "wiki" => cmd_wiki(cfg, rest),
         "page" => cmd_page(cfg),
+        "svg" => cmd_svg(cfg, rest),
         "-h" | "--help" | "help" => usage(),
         _ => usage(),
     };
@@ -155,6 +156,26 @@ fn xochitl_journal() -> String {
 fn cmd_wiki(cfg: Config, args: &[String]) -> Res {
     let (Some(what), Some(text)) = (args.first(), args.get(1)) else { usage() };
     let mut w = rm1_llm::wiki::Wiki::new(&cfg.wikipedia).ok_or("set [wikipedia] url in config.toml")?;
+    if what == "read" {
+        // C6: what the reader would show: the first hit, its blocks and pictures.
+        let t0 = Instant::now();
+        let hits = w.find(text, 8, &Cancel::new()).map_err(|e| e.to_string())?;
+        for h in &hits {
+            println!("hit: {} ({})", h.title, h.path);
+        }
+        let h = hits.first().ok_or("no hits")?;
+        let t1 = Instant::now();
+        let a = w.read(&h.path, &h.title, cfg.wikipedia.read_chars, cfg.wikipedia.read_images, &Cancel::new()).map_err(|e| e.to_string())?;
+        for b in &a.blocks {
+            match b {
+                rm1_llm::wiki::Block::Heading(t) => println!("## {t}"),
+                rm1_llm::wiki::Block::Para(t) => println!("{}", t.chars().take(100).collect::<String>()),
+                rm1_llm::wiki::Block::Picture(p) => println!("[picture {}x{}: {}]", p.w, p.h, p.caption),
+            }
+        }
+        eprintln!("[search {:?}, article {:?}]", t1 - t0, t1.elapsed());
+        return Ok(());
+    }
     let (tool, key) = match what.as_str() {
         "search" => ("search_wikipedia", "query"),
         "open" => ("open_article", "title"),
@@ -167,6 +188,22 @@ fn cmd_wiki(cfg: Config, args: &[String]) -> Res {
     Ok(())
 }
 
+/// C7: `rm1-llm svg IN.svg OUT.png [W H]`: render a drawing as the panel would, and time it.
+fn cmd_svg(cfg: Config, args: &[String]) -> Res {
+    let (Some(input), Some(out)) = (args.first(), args.get(1)) else { usage() };
+    let (w, h) = (args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1324), args.get(3).and_then(|v| v.parse().ok()).unwrap_or(800));
+    let svg = std::fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
+    let font = std::fs::read(&cfg.ui.font_path).map_err(|e| format!("font {}: {e}", cfg.ui.font_path))?;
+    let math = std::fs::read(&cfg.ui.fallback_font_path).unwrap_or_default();
+    let t0 = Instant::now();
+    let grey = rm1_llm::drawing::render(&svg, &[&font, &math], w, h)?;
+    let t1 = t0.elapsed();
+    let png = rm1_llm::capture::encode_png4(&grey.iter().map(|v| v >> 4).collect::<Vec<_>>(), w, h)?;
+    std::fs::write(out, png).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!("rendered {w}x{h} in {t1:?}");
+    Ok(())
+}
+
 // --- ask ------------------------------------------------------------------------------------
 
 fn cmd_ask(cfg: Config, args: &[String]) -> Res {
@@ -176,7 +213,7 @@ fn cmd_ask(cfg: Config, args: &[String]) -> Res {
     let mut first: Option<Duration> = None;
     let mut thinking = false;
     let mut result = Ok(());
-    llm::run(&cfg, &llm::Request::first(&cfg.user_prompt, Image::Png(png)), &Cancel::new(), &mut |ev| match ev {
+    llm::run(&cfg, &llm::Request::first(&cfg.first_question(), Image::Png(png)), &Cancel::new(), &mut |ev| match ev {
         LlmEvent::Thinking => {
             if !thinking {
                 eprintln!("[thinking… {:?}]", t0.elapsed());
@@ -338,6 +375,7 @@ enum Msg {
     Pen(ink::PenFrame),
     Key(u16, bool),
     Llm(u64, LlmEvent),
+    Wiki(u64, rm1_llm::reader::Outcome),
 }
 
 struct RealPlatform {
@@ -365,6 +403,28 @@ impl Platform for RealPlatform {
         if let Err(e) = self.touch.grab(on) {
             eprintln!("grab touch {on}: {e}");
         }
+    }
+
+    /// C6: Wikipedia work in its own thread (plain HTTP to kiwix-serve, then image decoding).
+    fn wiki(&mut self, id: u64, job: rm1_llm::reader::Job) {
+        use rm1_llm::reader::{Job, Outcome};
+        let cfg = self.cfg.wikipedia.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let Some(mut w) = rm1_llm::wiki::Wiki::new(&cfg) else {
+                let _ = tx.send(Msg::Wiki(id, Outcome::Failed("Wikipedia isn't set up ([wikipedia] url)".into())));
+                return;
+            };
+            let cancel = Cancel::new();
+            let out = match &job {
+                Job::Find(q) => w.find(q, 8, &cancel).map(Outcome::Hits),
+                Job::Read { path, title } => w.read(path, title, cfg.read_chars, cfg.read_images, &cancel).map(Outcome::Article),
+            };
+            let out = out.unwrap_or_else(|e| Outcome::Failed(format!("Wikipedia: {e}")));
+            eprintln!("[{id}] Wikipedia {job:?} in {:?}", t0.elapsed());
+            let _ = tx.send(Msg::Wiki(id, out));
+        });
     }
 
     fn start_request(&mut self, id: u64, req: llm::Request) {
@@ -551,7 +611,7 @@ fn run(cfg: Config) -> Res {
     };
     eprintln!("rm1-llm: screen {w}x{h}, touch range {}x{}, endpoint {:?}", map.x_max, map.y_max, cfg.endpoint);
     // For the e2e harness, which taps the buttons.
-    for (icon, r) in panel.status_buttons(true, true, true, true).into_iter().chain(panel.write_buttons()) {
+    for (icon, r) in panel.status_buttons(&rm1_llm::panel::View { pen: true, question: true, ask: true, trash: true, max: Some(false), ..Default::default() }).into_iter().chain(panel.write_buttons()) {
         eprintln!("rm1-llm: button {icon:?} at {} {}", r.x + r.w / 2, panel.rect.y + r.y + r.h / 2);
     }
     let ia = panel.ink_area();
@@ -580,8 +640,9 @@ fn run(cfg: Config) -> Res {
         panel_timeout: Duration::from_secs(cfg.ui.panel_timeout_s),
         read_wpm: cfg.ui.auto_scroll_wpm,
         scroll_lines: cfg.ui.scroll_lines,
-        user_prompt: cfg.user_prompt.clone(),
+        user_prompt: cfg.first_question(),
         model: cfg.model.clone(),
+        wiki: !cfg.wikipedia.url.is_empty(),
     };
     let platform = RealPlatform { cfg, tx, touch: touch_dev, keys: keys_dev, pen: pen_dev, cancels: HashMap::new() };
     let mut app = App::new(fb, platform, panel, settings);
@@ -594,6 +655,7 @@ fn run(cfg: Config) -> Res {
             Ok(Msg::Key(code, down)) => app.on_key(now, code, down),
             Ok(Msg::Pen(f)) => app.on_pen(now, f),
             Ok(Msg::Llm(id, ev)) => app.on_llm(now, id, ev),
+            Ok(Msg::Wiki(id, o)) => app.on_wiki(now, id, o),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

@@ -26,6 +26,18 @@ pub struct Panel {
     size: f32,
     margin: u32,
     pub rect: Rect,
+    /// Screen size: the panel is its bottom half, or all of it when maximised (C7).
+    screen: (u32, u32),
+    /// The fonts' bytes, for drawings (C7).
+    font_data: Vec<Vec<u8>>,
+}
+
+/// C7: a rendered drawing, grey 0..=255.
+#[derive(Debug, PartialEq)]
+pub struct Drawing {
+    pub w: u32,
+    pub h: u32,
+    pub grey: Vec<u8>,
 }
 
 /// What to show.
@@ -43,17 +55,68 @@ pub struct View {
     pub ask: bool,
     /// C8: show the [?] button (the shown answer's question has saved images).
     pub question: bool,
+    /// C7: the maximise button: None = not shown, Some(false) = maximise, Some(true) = restore.
+    pub max: Option<bool>,
+    /// C7: a drawing above the text (maximised panel only).
+    pub drawing: Option<std::sync::Arc<Drawing>>,
+    /// C6: pictures between the lines: (line index on this page, picture).
+    pub figures: Vec<(usize, std::sync::Arc<Drawing>)>,
+    /// C6: show the [W] button (look something up in Wikipedia).
+    pub wiki: bool,
+    /// C6: reading Wikipedia: only close and back are offered.
+    pub reading: bool,
 }
 
 impl Panel {
     /// UI-1: bottom half of a `width × height` screen.
     pub fn new(font_bytes: Vec<u8>, size: f32, margin: u32, width: u32, height: u32) -> Result<Panel, String> {
+        let font_data = vec![font_bytes.clone()];
         let font = FontVec::try_from_vec(font_bytes).map_err(|e| format!("font: {e}"))?;
         let rect = Rect { x: 0, y: height / 2, w: width, h: height - height / 2 };
-        Ok(Panel { font, fallback: None, size, margin, rect })
+        Ok(Panel { font, fallback: None, size, margin, rect, screen: (width, height), font_data })
+    }
+
+    /// C7: the whole screen (maximised) or its bottom half.
+    pub fn set_full(&mut self, full: bool) {
+        let (w, h) = self.screen;
+        self.rect = if full { Rect { x: 0, y: 0, w, h } } else { Rect { x: 0, y: h / 2, w, h: h - h / 2 } };
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.rect.y == 0
+    }
+
+    /// C7: text lines a drawing takes (45 % of the panel, in whole lines).
+    pub fn drawing_lines(&self) -> usize {
+        ((self.rect.h as f32 * 0.45) / self.line_height()) as usize
+    }
+
+    /// C7: the size a drawing is rendered at: the text width, `drawing_lines` high (less a gap).
+    pub fn drawing_size(&self) -> (u32, u32) {
+        (self.text_width() as u32, (self.drawing_lines() as f32 * self.line_height()) as u32 - 16)
+    }
+
+    /// C7: render a drawing at `drawing_size`, with the panel's fonts.
+    pub fn render_drawing(&self, svg: &str) -> Result<Drawing, String> {
+        let (w, h) = self.drawing_size();
+        let fonts: Vec<&[u8]> = self.font_data.iter().map(Vec::as_slice).collect();
+        Ok(Drawing { w, h, grey: crate::drawing::render(svg, &fonts, w, h)? })
+    }
+
+    /// C6: which line on the page (0 = the first under the status line) is at panel row `y`.
+    pub fn line_at(&self, y: u32) -> Option<usize> {
+        let top = (self.margin + BORDER) as f32 + self.line_height();
+        let i = ((y as f32 - top) / self.line_height()).floor();
+        (i >= 0.0 && (i as usize) < self.lines_per_page()).then_some(i as usize)
+    }
+
+    /// C7: lines of text per page under a drawing.
+    pub fn lines_per_page_drawing(&self) -> usize {
+        self.lines_per_page().saturating_sub(self.drawing_lines()).max(1)
     }
 
     pub fn with_fallback(mut self, font_bytes: Vec<u8>) -> Result<Panel, String> {
+        self.font_data.push(font_bytes.clone());
         self.fallback = Some(FontVec::try_from_vec(font_bytes).map_err(|e| format!("fallback font: {e}"))?);
         Ok(self)
     }
@@ -166,14 +229,54 @@ impl Panel {
         let status_left = if view.question { left.max((self.margin.min(24) + BORDER + self.icon_size() * 4 / 3) as f32) } else { left };
         self.draw_line(&mut img, w, h, status_left, baseline, &view.status, 96);
         baseline += lh;
+        if let Some(d) = &view.drawing {
+            // C7: under the status line, then the text below it.
+            let (x0, y0) = (left as usize, (baseline - ascent + 8.0).max(0.0) as usize);
+            for y in 0..d.h as usize {
+                for x in 0..d.w as usize {
+                    if let Some(px) = img.get_mut((y0 + y) * w + x0 + x).filter(|_| x0 + x < w - BORDER as usize && y0 + y < h - BORDER as usize) {
+                        *px = d.grey[y * d.w as usize + x];
+                    }
+                }
+            }
+            baseline += self.drawing_lines() as f32 * lh;
+        }
+        let first = baseline;
         for line in &view.lines {
-            self.draw_line(&mut img, w, h, left, baseline, line, 0);
+            // C6: headings underlined, captions grey.
+            if let Some(t) = line.strip_prefix(crate::reader::HEADING) {
+                self.draw_line(&mut img, w, h, left, baseline, t, 0);
+                let y = (baseline + 6.0) as usize;
+                let x1 = (left + self.measure(t)) as usize;
+                for yy in y..(y + 2).min(h) {
+                    for x in left as usize..x1.min(w - BORDER as usize) {
+                        img[yy * w + x] = 0;
+                    }
+                }
+            } else if let Some(t) = line.strip_prefix(crate::reader::CAPTION) {
+                self.draw_line(&mut img, w, h, left, baseline, t, 96);
+            } else {
+                self.draw_line(&mut img, w, h, left, baseline, line, 0);
+            }
             baseline += lh;
+        }
+        for (i, d) in &view.figures {
+            // Centred, from the top of its first line.
+            let y0 = (first - ascent + *i as f32 * lh).max(0.0) as usize + 4;
+            let x0 = (w.saturating_sub(d.w as usize)) / 2;
+            for y in 0..d.h as usize {
+                let yy = y0 + y;
+                if yy >= h - BORDER as usize {
+                    break;
+                }
+                let row = &d.grey[y * d.w as usize..(y + 1) * d.w as usize];
+                img[yy * w + x0..yy * w + x0 + row.len().min(w - x0)].copy_from_slice(&row[..row.len().min(w - x0)]);
+            }
         }
         if view.writing {
             self.draw_writing(&mut img, w, h);
         }
-        for (icon, r) in self.status_buttons(view.pen, view.question, view.ask, view.trash) {
+        for (icon, r) in self.status_buttons(view) {
             draw_icon(&mut img, w, r, icon, false);
         }
         img
@@ -226,12 +329,25 @@ impl Panel {
 
     /// UI-13, CV-2, CV-6: buttons in the status row, in panel coordinates: close at the top
     /// right, hide to its left, then the pen (when `pen`), then the bin (when `trash`, CV-17).
-    pub fn status_buttons(&self, pen: bool, question: bool, ask: bool, trash: bool) -> Vec<(Icon, Rect)> {
+    /// The status line's buttons for `v`'s flags, panel coordinates: [?] at the left; from the
+    /// right: close, hide, maximise/restore, ✎, ↻, 🗑.
+    pub fn status_buttons(&self, v: &View) -> Vec<(Icon, Rect)> {
+        let (pen, question, ask, trash) = (v.pen, v.question, v.ask, v.trash);
         let d = self.icon_size();
         let inset = self.margin.min(24) + BORDER;
         let close = Rect { x: self.rect.w - inset - d, y: inset, w: d, h: d };
         let mut out = vec![(Icon::Close, close)];
-        for (icon, on) in [(Icon::Hide, true), (Icon::Pen, pen), (Icon::Ask, ask), (Icon::Trash, trash)] {
+        let max = match v.max {
+            Some(true) => Some(Icon::Restore),
+            Some(false) => Some(Icon::Max),
+            None => None,
+        };
+        let items = if v.reading {
+            vec![(Icon::Back, true)]
+        } else {
+            vec![(Icon::Hide, true), (max.unwrap_or(Icon::Max), max.is_some()), (Icon::Pen, pen), (Icon::Wiki, v.wiki), (Icon::Ask, ask), (Icon::Trash, trash)]
+        };
+        for (icon, on) in items {
             if on {
                 let x = out.last().unwrap().1.x - d - d / 2;
                 out.push((icon, Rect { x, ..close }));
@@ -246,7 +362,7 @@ impl Panel {
 
     /// Close button (x, y, diameter) in panel coordinates.
     pub fn close_button(&self) -> (u32, u32, u32) {
-        let r = self.status_buttons(false, false, false, false)[0].1;
+        let r = self.status_buttons(&View::default())[0].1;
         (r.x, r.y, r.w)
     }
 
@@ -297,6 +413,13 @@ pub enum Icon {
     Ask,
     /// Circled question mark: show the question that was asked (C8).
     Question,
+    /// Corners pointing out / in: the panel takes the whole screen, or goes back (C7).
+    Max,
+    Restore,
+    /// A W: look something up in Wikipedia (C6).
+    Wiki,
+    /// An arrow pointing left: back (C6).
+    Back,
     /// Text buttons of the writing sub-panel.
     Clear,
     Cancel,
@@ -360,6 +483,33 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
             ((0.4, -0.15), (0.0, 0.1)),
             ((0.0, 0.1), (0.0, 0.45)),
             ((0.0, 0.95), (0.0, 1.0)),
+        ],
+        Icon::Wiki => &[
+            ((-1.0, -0.7), (-0.55, 0.8)),
+            ((-0.55, 0.8), (0.0, -0.4)),
+            ((0.0, -0.4), (0.55, 0.8)),
+            ((0.55, 0.8), (1.0, -0.7)),
+        ],
+        Icon::Back => &[((-0.9, 0.0), (0.9, 0.0)), ((-0.9, 0.0), (-0.3, -0.6)), ((-0.9, 0.0), (-0.3, 0.6))],
+        Icon::Max => &[
+            ((-0.9, -0.9), (-0.3, -0.9)),
+            ((-0.9, -0.9), (-0.9, -0.3)),
+            ((0.9, -0.9), (0.3, -0.9)),
+            ((0.9, -0.9), (0.9, -0.3)),
+            ((-0.9, 0.9), (-0.3, 0.9)),
+            ((-0.9, 0.9), (-0.9, 0.3)),
+            ((0.9, 0.9), (0.3, 0.9)),
+            ((0.9, 0.9), (0.9, 0.3)),
+        ],
+        Icon::Restore => &[
+            ((-0.3, -0.3), (-0.9, -0.3)),
+            ((-0.3, -0.3), (-0.3, -0.9)),
+            ((0.3, -0.3), (0.9, -0.3)),
+            ((0.3, -0.3), (0.3, -0.9)),
+            ((-0.3, 0.3), (-0.9, 0.3)),
+            ((-0.3, 0.3), (-0.3, 0.9)),
+            ((0.3, 0.3), (0.9, 0.3)),
+            ((0.3, 0.3), (0.3, 0.9)),
         ],
         Icon::Clear | Icon::Cancel | Icon::Send => &[],
     };
@@ -495,19 +645,21 @@ mod tests {
         assert_eq!(row_dark(ia.y + 10), 0, "no answer text under the ink area");
         assert!(row_dark(wa.y) > 1000, "rule above the sub-panel");
         // Pen button only when asked for.
-        assert_eq!(p.status_buttons(false, false, false, false).len(), 2);
-        assert_eq!(p.status_buttons(true, false, false, false)[2].0, Icon::Pen);
-        let all = p.status_buttons(true, false, false, true);
+        let b = |pen, question, ask, trash, max| p.status_buttons(&View { pen, question, ask, trash, max, ..View::default() });
+        assert_eq!(b(false, false, false, false, None).len(), 2);
+        assert_eq!(b(true, false, false, false, None)[2].0, Icon::Pen);
+        let all = b(true, false, false, true, None);
         assert_eq!(all.iter().map(|b| b.0).collect::<Vec<_>>(), [Icon::Close, Icon::Hide, Icon::Pen, Icon::Trash]);
         assert!(all[3].1.x > 900, "status row keeps room for text: {:?}", all[3].1);
         // C8: [?] at the left, the status text after it; the rest still leave room for
         // "Q12 · your question".
-        let all = p.status_buttons(true, true, true, true);
-        assert_eq!(all.iter().map(|b| b.0).collect::<Vec<_>>(), [Icon::Close, Icon::Hide, Icon::Pen, Icon::Ask, Icon::Trash, Icon::Question]);
-        let q = all[5].1;
+        let all = b(true, true, true, true, Some(false));
+        assert_eq!(all.iter().map(|b| b.0).collect::<Vec<_>>(), [Icon::Close, Icon::Hide, Icon::Max, Icon::Pen, Icon::Ask, Icon::Trash, Icon::Question]);
+        let q = all[6].1;
         assert!(q.x < 40 && q.y == all[0].1.y, "{q:?}");
         let text_left = (p.margin.min(24) + BORDER + p.icon_size() * 4 / 3) as f32;
-        assert!(all[4].1.x as f32 > text_left + p.measure("Q12 · your question") + 20.0, "{:?}", all[4].1);
+        assert!(all[5].1.x as f32 > text_left + p.measure("Q12 · your question") + 20.0, "{:?}", all[5].1);
+        assert_eq!(b(false, false, false, false, Some(true))[2].0, Icon::Restore);
     }
 
     #[test]

@@ -54,10 +54,31 @@ streamed proper `tool_calls` deltas. Results:
 - **WIKI-8** [H] On the tablet, a "who?" mark next to a name answers with facts from the looked-up
   article. Nothing is looked up for an ordinary page.
 
+## On demand, by handwriting (C6, built 2026-12-07)
+
+- **WIKI-10** [U] With `[wikipedia] url` set, a finished answer shows a W button. W opens the
+  writing area (status `Wikipedia: write what to look up`). Send sends only the handwriting to the
+  model with a small "read these words" prompt (thinking off, 64 tokens, temperature 0: 0.7–1.2 s
+  on Super VL). Nothing is read on the tablet. Unreadable writing → `Couldn't read that: try W
+  again, writing more clearly`.
+- **WIKI-11** [U] The words are looked up on kiwix-serve: title suggestions first (`/suggest`, so
+  "Einstein" finds Albert Einstein), then full-text results; at most 8, no repeats. The panel
+  maximises and lists them: the title underlined, up to 3 lines of snippet. Tapping a result (pen
+  or finger) opens it. No hits → `Wikipedia: nothing found for “…”`.
+- **WIKI-12** [U] An article is read as plain text with its headings underlined and its pictures
+  inline (the Kiwix thumbnails, WebP or PNG, greyed, scaled at most 2× and to fit one page),
+  each kept on one page with up to 3 grey caption lines. TeX in formulas becomes Unicode
+  (`a^{2}` → a², `\alpha` → α). At most `read_chars` (60,000) characters of text and
+  `read_images` (12) pictures. Measured on the tablet: search 0.4 s, article 1.3 s.
+- **WIKI-13** [U] ← → page through results or article. Back: from an article to the results, from
+  the results to the answer, with the panel size as it was before.
+
 ## Tools
 
 - `rm1-llm wiki search TEXT` / `rm1-llm wiki open TITLE` run one lookup and print what the model
   would read. Use it on the tablet to check it can reach kiwix-serve.
+- `rm1-llm wiki read TEXT` finds TEXT and prints the first article as the reader lays it out
+  (blocks, picture sizes, timings).
 - `tools/spike_tools.py [--kiwix URL]` runs fixture pages through the tool loop from the dev
   machine.
 - The mock server (`tools/mock_vllm.py`) also plays kiwix-serve. Scenarios `lookup` and

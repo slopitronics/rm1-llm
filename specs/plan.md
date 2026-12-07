@@ -63,11 +63,11 @@ See `conversation.md`: C0 (spikes) **done** → C1 (page viewer, close only via 
 PDF/EPUB page text alongside the image; "explain like I'm…" levels; per-book glossary notebook. Spec these when we get there.
 
 Ideas raised 2026-12-06, not decided:
-- **C6: Wikipedia on demand, by handwriting** (user, 2026-12-06; not designed yet). A Wikipedia button on the panel opens the writing area. The handwritten words go to the model on the Spark, which reads them (no keyboard, no OCR on the tablet). Then either:
+- **C6: Wikipedia on demand, by handwriting** (user, 2026-12-06). **Built 2026-12-07** (`wikipedia.md` WIKI-10..13: the *read* option, with pictures inline at the user's request), deployed; waiting for the user's trial (checklist 41–43). Original idea: A Wikipedia button on the panel opens the writing area. The handwritten words go to the model on the Spark, which reads them (no keyboard, no OCR on the tablet). Then either:
   - *ask:* the model answers using a forced lookup (`tool_choice` naming `search_wikipedia`), or
   - *read:* the matching articles are listed, and a tap shows one as plain text, paged in the panel.
   The same scribble → query flow could later drive the C5 browser utility.
-- **C7: drawings in answers** (user, 2026-12-06). **Spike 2026-12-06** (`tools/spike_svg.py`, rendered with resvg by `examples/svg2png.rs`):
+- **C7: drawings in answers** (user, 2026-12-06). **Built 2026-12-07** (`drawings.md`): the model's SVG is rendered on the tablet; the panel maximises for it (and has a maximise button for any answer); deployed, waiting for the user's trial (checklist 38–40). **Spike 2026-12-06** (`tools/spike_svg.py`, rendered with resvg; now `rm1-llm svg IN.svg OUT.png`):
   - With a prompt offering one SVG drawing, Super VL drew on 2 of 4 fixture pages: the semaphore code (a three-box flow) and square-integrable (a curve with the area under it shaded, a, b and the integral labelled). It chose not to draw for "who is Peterson?" or the unmarked page.
   - The drawings are correct and readable in 16 greys. They are also plain: they use the top half of the canvas only, have connecting lines without arrowheads, and one label runs over a box edge.
   - Cost: 42–66 s instead of 15–45 s (about 1,000 more tokens).

@@ -52,4 +52,12 @@ max_lookups = 2       # tool calls per answer
 article_chars = 4000  # how much of an article the model reads
 timeout_s = 10.0
 stall_s = 120.0       # quiet spell allowed while lookups are offered (specs/llm-client.md LLM-13a)
+read_chars = 60000    # C6: reading an article on the tablet: at most this much text
+read_images = 12      # C6: … and this many pictures
 # prompt = "..."      # added to the system prompt when url is set; default in src/config.rs
+
+[drawing]             # C7: the model may add one SVG drawing to an answer (specs/drawings.md)
+enabled = true
+max_tokens = 8192     # token cap while drawings are on (used if higher than max_tokens above)
+# ask = "Draw it if a picture helps."   # added to the first question
+# prompt = "..."      # added to the system prompt; default in src/config.rs

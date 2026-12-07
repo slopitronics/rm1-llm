@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """C7 spike: can Super VL explain with a drawing? Sends fixture pages with a prompt that offers
 one SVG drawing, saves the SVG and the text, and times it. Render with
-`cargo run --example svg2png -- x.svg x.png`. Python 3 stdlib only.
+`cargo run -- svg x.svg x.png`. Python 3 stdlib only.
 
     tools/spike_svg.py OUTDIR [pages...]
 """
@@ -11,16 +11,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from eval_pages import rust_const  # noqa: E402
 
-DRAW_PROMPT = """The panel can also show ONE drawing, above your text, when a picture explains better \
-than words: a diagram, a graph of a function, a timeline, steps of an algorithm, a geometric figure. \
-Write it as SVG, between <svg and </svg>, before your text. Rules for the drawing:
-- viewBox="0 0 1300 800"; white background; black and greys only (e-ink, no colour);
-- lines at least 3 wide, text at least 28 high, sans-serif; label the important parts;
-- simple and correct beats detailed; no images, no scripts, no external fonts;
-- draw graphs from computed points (a <polyline> or <path>), with labelled axes.
-Then explain in plain text as usual, referring to the drawing. If a drawing wouldn't help, don't draw."""
+DRAW_PROMPT = rust_const("DEFAULT_DRAWING_PROMPT")  # the app's own (src/config.rs)
 
-USER = "Help me understand this. Draw it if a picture helps. Be concise."
+USER = rust_const("DEFAULT_USER_PROMPT") + " " + rust_const("DEFAULT_DRAWING_ASK")
 
 
 def main():
@@ -31,7 +24,7 @@ def main():
     for page in pages:
         name = os.path.splitext(os.path.basename(page))[0]
         png = base64.b64encode(open(page, "rb").read()).decode()
-        body = {"model": "nemotron-super-vl", "stream": False, "max_tokens": 8000, "temperature": 0.2,
+        body = {"model": "nemotron-super-vl", "stream": False, "max_tokens": int(os.environ.get("MAX_TOKENS", "4096")), "temperature": 0.2,
                 "chat_template_kwargs": {"enable_thinking": True},
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": [{"type": "text", "text": USER},
