@@ -1,0 +1,32 @@
+[package]
+name = "rm1-llm"
+version = "0.1.0"
+edition = "2024"
+description = "Ask a local vision LLM about the reMarkable 1 screen"
+license = "MIT"
+
+[dependencies]
+png = "0.17"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+libc = "0.2"
+ab_glyph = "0.2"
+resvg = { version = "0.50", default-features = false, features = ["text"] }  # C7 drawings
+image-webp = "0.2.5"
+
+[dev-dependencies]
+flate2 = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+# Font rendering and PNG encoding are slow unoptimised; keep tests fast.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.test]
+opt-level = 1

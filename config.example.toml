@@ -1,0 +1,78 @@
+# rm1-llm config. Copy to /home/root/rm1-llm/config.toml on the tablet.
+# Every key is optional; defaults are shown. Unknown keys are an error (catches typos).
+
+endpoint = "http://192.168.1.5:8000/v1"   # OpenAI-compatible API base URL
+model = "nemotron-super-vl"                # vLLM --served-model-name ("nemotron-omni" for the smaller, faster model)
+# api_key = ""                             # sent as "Authorization: Bearer ..." if set
+# system_prompt = "..."                    # see src/config.rs for the default
+# user_prompt = "Help me understand this. Be concise."
+# follow_up_prompt = "..."                 # added for handwritten follow-ups; see src/config.rs
+max_tokens = 4096
+temperature = 0.2
+
+[timeouts]
+connect_s = 3.0        # TCP connect
+first_token_s = 60.0   # until the first byte of the response
+stall_s = 30.0         # max gap between bytes while streaming
+
+# Merged into the request body as-is. Nemotron: thinking on (careful, ~8 s) or off (~3 s).
+[request.extra]
+chat_template_kwargs = { enable_thinking = true }
+
+[ui]
+font_path = "/usr/share/fonts/ttf/noto/NotoSans-VariableFont_wdth,wght.ttf"
+fallback_font_path = "/home/root/rm1-llm/fonts/NotoSansMath-Regular.ttf"  # maths symbols
+font_size = 48.0       # 32 too small, 64 too big (manual check, 2026-12-06)
+margin_px = 40
+refresh_interval_ms = 300
+panel_timeout_s = 600
+auto_scroll_wpm = 220.0   # long answers scroll at this reading pace; 0 = off (page with buttons)
+scroll_lines = 3          # lines per scroll step
+
+[input]
+corner_px = 340        # hot-corner box size, top-left and bottom-right
+hold_s = 3.0           # two-thumb hold time
+grab_pen = true
+touch_name = "cyttsp5_mt"
+buttons_name = "gpio-keys"
+pen_name = "Wacom I2C Digitizer"
+
+[captures]
+keep = 0               # keep the last N captured PNGs for debugging
+dir = "/home/root/rm1-llm/captures"
+
+[conversations]       # saved questions and answers per document page (specs/conversation.md CV-14)
+dir = "/home/root/rm1-llm/conversations"   # "" turns saving off
+xochitl_dir = "/home/root/.local/share/remarkable/xochitl"   # read only: finds the open document and page
+
+[wikipedia]           # C4: the model may look things up in a local Wikipedia (specs/wikipedia.md)
+url = ""              # kiwix-serve, e.g. "http://192.168.1.25:8090" (tools/kiwix/); "" = no lookups
+book = ""             # .zim name without .zim; "" = the server's first book
+max_lookups = 2       # tool calls per answer
+article_chars = 4000  # how much of an article the model reads
+timeout_s = 10.0
+stall_s = 120.0       # quiet spell allowed while lookups are offered (specs/llm-client.md LLM-13a)
+read_chars = 60000    # C6: reading an article on the tablet: at most this much text
+read_images = 12      # C6: … and this many pictures
+# prompt = "..."      # added to the system prompt when url is set; default in src/config.rs
+
+[drawing]             # C7: the model may add one SVG drawing to an answer (specs/drawings.md)
+enabled = true
+max_tokens = 8192     # token cap while drawings are on (used if higher than max_tokens above)
+# prompt = "..."      # added to the system prompt of follow-ups; default in src/config.rs
+                      # first answers are text only (DRAW-12)
+
+[web]                 # C5: the web, rendered on the homelab in a gVisor sandbox (specs/web.md)
+url = ""              # the renderer, e.g. "http://192.168.1.25:8091" (tools/web/); "" = no web button
+timeout_s = 30.0      # a page load, a followed link or Back
+# history = "/home/root/rm1-llm/web-history.txt"   # addresses opened, for shortcuts; "" = none
+
+[wifi]                # Wi-Fi on demand (specs/wifi.md)
+on_demand = true      # a request switches Wi-Fi on if it's off (status "Turning on Wi-Fi…")
+off_after_s = 120     # ...and off again after this long with no request, if the app switched it on
+wait_s = 30           # how long a request waits for the server once Wi-Fi is on
+
+[claude]              # C11: the Claude switch (specs/claude.md); the shim in tools/claude/
+# url = "http://192.168.1.25:8092/v1"   # empty or missing: no Claude switch
+# model = "claude"
+# timeout_s = 330     # the shim gives up at 300 s

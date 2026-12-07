@@ -1,0 +1,15 @@
+# User service: the Claude shim for rm1-llm (C11, specs/claude.md). Install:
+#   cp tools/claude/rm1-claude.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#   systemctl --user enable --now rm1-claude
+# Serves http://<this machine>:8092/v1 on the LAN; the mailbox is on the NAS share.
+[Unit]
+Description=rm1-llm Claude shim (C11)
+After=network-online.target remote-fs.target
+
+[Service]
+ExecStart=/usr/bin/python3 /home/syd/rm1-llm/tools/claude/shim.py --port 8092 --mailbox /mnt/model-cache/claude --require-mount /mnt/model-cache --timeout 300 --claude /home/syd/.local/bin/claude
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

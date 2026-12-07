@@ -1,0 +1,17 @@
+# rm1-llm daemon (specs/app.md APP-8). Source in /home/root/rm1-llm/ (survives firmware
+# updates); install.sh copies it into /etc/systemd/system/ (which updates wipe). A copy, not a
+# link: /home isn't mounted yet when systemd loads units at boot.
+[Unit]
+Description=rm1-llm: ask a local vision LLM about the screen
+After=xochitl.service network-online.target
+RequiresMountsFor=/home/root/rm1-llm
+Wants=network-online.target
+
+[Service]
+ExecStart=/home/root/rm1-llm/rm1-llm --config /home/root/rm1-llm/config.toml run
+Restart=on-failure
+RestartSec=2
+# Logs: journalctl -u rm1-llm -f
+
+[Install]
+WantedBy=multi-user.target

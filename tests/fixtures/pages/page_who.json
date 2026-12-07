@@ -1,0 +1,15 @@
+{
+ "source": "tablet capture 2026-12-06 (book page; the panel was hidden with [v], the floating buttons blanked out, so the bottom-right corner is white)",
+ "expect_any": [
+  "Gary",
+  "G.L. Peterson",
+  "G. L. Peterson",
+  "1981"
+ ],
+ "expect_none": [
+  "p_j",
+  "pj is",
+  "wait statement"
+ ],
+ "note": "Circle around \"Peterson's\" in the Fig. 2.6 caption, handwritten \"who ?\" just below it. Correct reading: who is (Gary L.) Peterson? The old prompt answered 'which process executes the wait statement' instead (2/2). With the LLM-16 prompt: question understood 6/6; first name right 4/6 (Charles, William once each) on Nemotron 3 Nano Omni. Super VL (2026-12-06): circle and question read right 3/3, facts right 3/3 (Gary L. / G.L. Peterson, 1981), 9.6 s median."
+}
