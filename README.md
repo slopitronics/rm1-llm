@@ -1,5 +1,5 @@
 # rm1-llm
-<a href="https://slopitron.github.io/rm1-llm/">
+<a href="https://slopitronics.github.io/rm1-llm/">
   <img src="docs/gallery/rm1-llm_02.png" alt="rm1-llm walkthrough: click to open the slides">
 </a>
 
