@@ -7,7 +7,7 @@ const ICON: u32 = 88;
 /// No fonts in tests: labels draw nothing.
 struct NoLabels;
 impl Labels for NoLabels {
-    fn label(&self, _: &mut [u8], _: usize, _: usize, _: Rect, _: &str, _: bool) {}
+    fn label(&self, _: &mut [u8], _: usize, _: usize, _: Rect, _: &str, _: bool, _: f32) {}
 }
 
 fn at(t0: Instant, ms: u64) -> Instant {
@@ -269,6 +269,11 @@ fn on_screen_at(s: &Session, (x, y): (f32, f32)) -> (f32, f32) {
     (r.x as f32 + 0.5, r.y as f32 + 0.5)
 }
 
+fn on_pen_at(s: &Session, x: f32, y: f32) -> PenFrame {
+    let (x, y) = on_screen_at(s, (x, y));
+    pen(x, y, true)
+}
+
 fn tap_button(s: &mut Session, t: Instant, b: BarButton) -> Vec<Out> {
     let at = on_screen_at(s, button(s, b));
     s.on_touch(t, vec![finger(9, at)], false);
@@ -337,7 +342,14 @@ fn mac_screens() {
     let black: Vec<(u32, u32)> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| buf[(y * w + x) as usize] < 8).collect();
     let panel = crate::panel::Panel::new(crate::panel::test_font(), 32.0, 40, 1404, 1872).unwrap();
     let t0 = Instant::now();
-    for (name, turn, zooms) in [("portrait-2x", false, 0), ("portrait-4x", false, 2), ("landscape-3x", true, 1), ("landscape-4x", true, 2)] {
+    for (name, turn, zooms, write) in [
+        ("portrait-2x", false, 0, false),
+        ("portrait-4x", false, 2, false),
+        ("landscape-3x", true, 1, false),
+        ("landscape-4x", true, 2, false),
+        ("portrait-write", false, 0, true),
+        ("landscape-write", true, 1, true),
+    ] {
         let mut s = session(t0);
         s.on_event(at(t0, 0), frame(1, Rect { x: 0, y: 0, w, h }, &black));
         if turn {
@@ -345,6 +357,17 @@ fn mac_screens() {
         }
         for i in 0..zooms {
             tap_button(&mut s, at(t0, 20 + i), BarButton::Zoom);
+        }
+        if write {
+            tap_button(&mut s, at(t0, 30), BarButton::Write);
+            let ink = s.writing().unwrap().ink;
+            // A scribble, and a note.
+            for i in 0..40u64 {
+                let (x, y) = (ink.x as f32 + 60.0 + 8.0 * i as f32, ink.y as f32 + 60.0 + 30.0 * ((i as f32) / 3.0).sin());
+                let f = on_pen_at(&s, x, y);
+                s.on_pen(at(t0, 100 + i), f);
+            }
+            s.on_read(Ok("Hello, Mac".into()));
         }
         let px = s.render(Rect { x: 0, y: 0, w: 1404, h: 1872 }, &panel);
         let (img, iw, ih) = if turn {
@@ -362,4 +385,53 @@ fn mac_screens() {
         let g4: Vec<u8> = img.iter().map(|v| v / 17).collect();
         std::fs::write(format!("{dir}/{name}.png"), crate::capture::encode_png4(&g4, iw, ih).unwrap()).unwrap();
     }
+}
+
+#[test]
+fn mac19_write_type_and_the_text_is_typed() {
+    let t0 = Instant::now();
+    let mut s = session(t0);
+    s.on_event(at(t0, 0), frame(1, Rect { x: 0, y: 0, w: 512, h: 342 }, &[]));
+    let out = tap_button(&mut s, at(t0, 10), BarButton::Write);
+    let w = s.writing().expect("the writing area").clone();
+    assert_eq!(w.area, s.layout().write);
+    assert!(paints(&out).iter().any(|(r, _)| r.y <= w.area.y && r.y + r.h >= w.area.y + w.area.h));
+    // The keys it covers are gone; its own Space is a key like any.
+    let space = w.keys.iter().find(|k| k.0.label == "Space").unwrap().1;
+    let sp = ((space.x + 5) as f32, (space.y + 5) as f32);
+    assert_eq!(sends(&s.on_touch(at(t0, 20), vec![finger(1, sp)], false)), vec![Input::Key("Space", true)]);
+    s.on_touch(at(t0, 30), vec![], false);
+    let shift = s.layout().keys.iter().find(|k| k.0.label == "Shift").unwrap().1;
+    assert!(sends(&s.on_touch(at(t0, 40), vec![finger(2, ((shift.x + 5) as f32, (shift.y + 5) as f32))], false)).is_empty());
+    s.on_touch(at(t0, 50), vec![], false);
+    // The pen writes (it doesn't click or move the Mac), the ink painted fast.
+    let (x, y) = ((w.ink.x + 100) as f32, (w.ink.y + 100) as f32);
+    let mut out = Vec::new();
+    for (i, dx) in [0.0, 20.0, 40.0, 60.0].iter().enumerate() {
+        out.extend(s.on_pen(at(t0, 100 + 60 * i as u64), pen(x + dx, y + dx / 2.0, true)));
+    }
+    out.extend(s.on_pen(at(t0, 400), pen(x + 60.0, y + 30.0, false)));
+    out.extend(s.on_tick(at(t0, 500)));
+    assert!(sends(&out).is_empty(), "{:?}", sends(&out));
+    assert!(paints(&out).iter().any(|&(r, wave)| wave == Wave::Fast && r.x <= x as u32 && r.y <= y as u32));
+    assert_eq!(s.writing().unwrap().strokes.len(), 1);
+    // Type: the writing goes to be read, and is wiped.
+    let ty = s.writing().unwrap().buttons.iter().find(|b| b.0 == writing::WriteButton::Type).unwrap().1;
+    let tp = ((ty.x + 5) as f32, (ty.y + 5) as f32);
+    s.on_pen(at(t0, 600), pen(tp.0, tp.1, true));
+    let out = s.on_pen(at(t0, 650), pen(tp.0, tp.1, false));
+    let Some(Out::Read { grey, w: iw, h: ih }) = out.iter().find(|o| matches!(o, Out::Read { .. })) else { panic!("{out:?}") };
+    assert_eq!(grey.len(), (*iw * *ih) as usize);
+    assert!(s.writing().unwrap().strokes.is_empty() && s.writing().unwrap().reading);
+    assert_eq!(s.writing().unwrap().note, "Reading your writing…");
+    // The reading comes: typed, and shown.
+    let out = s.on_read(Ok("Hi!\n".into()));
+    assert_eq!(sends(&out), vec![Input::Type("KeyH", true), Input::Type("KeyI", false), Input::Type("Digit1", true)]);
+    assert_eq!(s.writing().unwrap().note, "Typed: Hi!");
+    assert_eq!(s.on_read(Ok("?".into())).len(), 1, "nothing typed, the note painted");
+    assert_eq!(s.writing().unwrap().note, "Couldn't read that: write again");
+    // ✎ again: the keys come back.
+    tap_button(&mut s, at(t0, 800), BarButton::Write);
+    assert!(s.writing().is_none());
+    assert_eq!(sends(&s.on_touch(at(t0, 900), vec![finger(3, ((shift.x + 5) as f32, (shift.y + 5) as f32))], false)), vec![Input::Key("Shift", true)]);
 }

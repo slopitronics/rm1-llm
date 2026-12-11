@@ -8,7 +8,7 @@ Requires=docker.service
 [Service]
 ExecStartPre=/usr/local/lib/rm1-web/firewall.sh
 ExecStartPre=-/usr/bin/docker rm -f rm1-web
-ExecStart=/usr/bin/docker run --rm --name rm1-web --runtime=runsc \
+ExecStart=/usr/bin/docker run --rm --init --name rm1-web --runtime=runsc \
     --network rm1web -p 8091:8091 \
     -v /usr/local/lib/rm1-web/resolv.conf:/etc/resolv.conf:ro -v @HERE@:/app:ro \
     --read-only --tmpfs /tmp:size=512m --tmpfs /home/pwuser:size=256m --shm-size 512m \

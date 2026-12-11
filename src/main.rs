@@ -23,7 +23,7 @@ use rm1_llm::touch::{self, MtTracker, TouchMap};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -243,11 +243,9 @@ fn cmd_mac(cfg: Config, args: &[String]) -> Res {
     // A frame, or None when nothing came for a while (the Mac is still).
     let mut next: Box<dyn FnMut(u64) -> Result<Option<rm1_llm::mac::Frame>, String>> = if local {
         let (tx, rx) = mpsc::channel();
-        let (input, irx) = mpsc::channel();
-        let (m, c, net) = (cfg.mac.clone(), cancel.clone(), Net::new(cfg.wifi.clone()));
-        std::thread::spawn(move || mac_local(0, &m, &net, &tx, &c, irx));
+        let local = LocalMac::start(0, &cfg.mac, &Net::new(cfg.wifi.clone()), &tx);
         Box::new(move |_| {
-            let _keep_it_running = &input;
+            let _keep_it_running = &local;
             loop {
                 match rx.recv_timeout(Duration::from_secs(1)) {
                     Ok(Msg::Mac(_, Event::Frame(f))) => return Ok(Some(f)),
@@ -567,7 +565,11 @@ struct RealPlatform {
     keys: EvDev,
     pen: Option<EvDev>,
     cancels: HashMap<u64, Cancel>,
+    /// The network Mac, while it's up.
     mac: Option<MacLink>,
+    /// The Mac Plus, running or frozen (MAC-20), and whether a visit to it is on.
+    local: Option<LocalMac>,
+    local_on: bool,
 }
 
 /// C12: while the Mac is up, its frame thread (stopped with `cancel`) and its input thread
@@ -631,96 +633,226 @@ fn mac_input(cfg: &config::Mac, rx: Receiver<Vec<rm1_llm::mac::Input>>) {
     let cancel = Cancel::new();
     while let Ok(first) = rx.recv() {
         let batch = coalesce(first.into_iter().chain(rx.try_iter().flatten()));
-        if let Err(e) = client.send(&batch, &cancel) {
-            eprintln!("rm1-llm: {e}");
+        for part in batch.chunks(200) {
+            if let Err(e) = client.send(part, &cancel) {
+                eprintln!("rm1-llm: {e}");
+            }
         }
     }
 }
 
-/// C12 (MAC-12): the Mac Plus on the tablet: `rm1-minivmac` as a child process, frames on its
-/// stdout, input on its stdin. When `rx` ends (Stop drops its sender) its stdin closes and it
-/// turns off; if it hasn't 3 s after the cancel, it is killed. With library disks (MAC-16),
-/// Wi-Fi is held on while it runs; if the server can't be reached it starts without them.
-fn mac_local(id: u64, cfg: &config::Mac, net: &Net, tx: &Sender<Msg>, cancel: &Cancel, rx: Receiver<Vec<rm1_llm::mac::Input>>) {
-    use rm1_llm::mac::{Event, State, proto};
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-    let send = |ev: Event| tx.send(Msg::Mac(id, ev)).is_ok();
-    let mut args = vec!["--dir".to_string(), cfg.dir.clone(), "--speed".into(), cfg.speed.to_string()];
-    let mut _wifi = None;
-    if !cfg.disks_url.is_empty() {
-        let (job, up) = net.up(&cfg.disks_url, &|s| {
-            send(Event::Status(s.into()));
-        });
-        _wifi = Some(job);
-        match up {
-            Ok(()) => args.extend(["--disks-url".to_string(), cfg.disks_url.clone()]),
-            Err(e) => eprintln!("rm1-llm: Mac Plus without its library disks: {e}"),
+/// C12 (MAC-12, MAC-20): the Mac Plus on the tablet, `rm1-minivmac` as a child process
+/// (frames on its stdout, input on its stdin), kept between visits: when a visit ends it is
+/// frozen (SIGSTOP: no CPU, its memory kept) and lets go of Wi-Fi; the next visit thaws it
+/// where it was. It stops for good when dropped (its stdin closes and it turns off; killed if it
+/// hasn't 3 s later), or when the app goes. With library disks (MAC-16), Wi-Fi is held on while
+/// it runs; if their server can't be reached it starts without them.
+struct LocalMac {
+    /// 0 until started.
+    pid: Arc<std::sync::atomic::AtomicU32>,
+    /// The visit its frames are for.
+    id: Arc<AtomicU64>,
+    input: Sender<Vec<rm1_llm::mac::Input>>,
+    /// Running or starting (false once it has stopped: the next visit starts a new one).
+    alive: Arc<AtomicBool>,
+    frozen: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    wifi: Arc<Mutex<Option<NetJob>>>,
+    net: Net,
+    cfg: config::Mac,
+    tx: Sender<Msg>,
+}
+
+impl LocalMac {
+    fn start(id: u64, cfg: &config::Mac, net: &Net, tx: &Sender<Msg>) -> LocalMac {
+        let (input, rx) = mpsc::channel();
+        let m = LocalMac {
+            pid: Default::default(),
+            id: Arc::new(AtomicU64::new(id)),
+            input,
+            alive: Arc::new(AtomicBool::new(true)),
+            frozen: Default::default(),
+            stopping: Default::default(),
+            wifi: Default::default(),
+            net: net.clone(),
+            cfg: cfg.clone(),
+            tx: tx.clone(),
+        };
+        let run = m.parts();
+        std::thread::spawn(move || run.run(rx));
+        m
+    }
+
+    fn parts(&self) -> LocalRun {
+        LocalRun {
+            pid: self.pid.clone(),
+            id: self.id.clone(),
+            alive: self.alive.clone(),
+            frozen: self.frozen.clone(),
+            stopping: self.stopping.clone(),
+            wifi: self.wifi.clone(),
+            net: self.net.clone(),
+            cfg: self.cfg.clone(),
+            tx: self.tx.clone(),
         }
     }
-    let spawned = Command::new(&cfg.emulator)
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn();
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => {
-            send(Event::Failed(format!("Mac Plus: {}: {e}", cfg.emulator)));
-            return;
+
+    fn signal(&self, sig: libc::c_int) {
+        let pid = self.pid.load(Ordering::SeqCst);
+        if pid != 0 {
+            unsafe { libc::kill(pid as libc::pid_t, sig) };
         }
-    };
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return };
-    std::thread::spawn(move || {
-        while let Ok(first) = rx.recv() {
-            let batch = proto::coalesce(first.into_iter().chain(rx.try_iter().flatten()));
-            if writeln!(stdin, "{}", proto::encode(&batch)).and_then(|()| stdin.flush()).is_err() {
+    }
+
+    /// MAC-20: the visit is over: freeze it, let go of Wi-Fi.
+    fn freeze(&self) {
+        self.frozen.store(true, Ordering::SeqCst);
+        self.signal(libc::SIGSTOP);
+        self.wifi.lock().unwrap().take();
+        eprintln!("rm1-llm: Mac Plus frozen");
+    }
+
+    /// MAC-20: a new visit: Wi-Fi back for the library disks, then on from where it was, the
+    /// whole screen sent again.
+    fn thaw(&self, id: u64) {
+        self.id.store(id, Ordering::SeqCst);
+        let run = self.parts();
+        let input = self.input.clone();
+        let pid = self.pid.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = run.wifi_up() {
+                eprintln!("rm1-llm: Mac Plus thawed without Wi-Fi: {e}");
+            }
+            run.frozen.store(false, Ordering::SeqCst);
+            let p = pid.load(Ordering::SeqCst);
+            if p != 0 {
+                unsafe { libc::kill(p as libc::pid_t, libc::SIGCONT) };
+            }
+            let _ = input.send(vec![rm1_llm::mac::Input::Refresh]);
+            eprintln!("rm1-llm: Mac Plus thawed");
+        });
+    }
+}
+
+impl Drop for LocalMac {
+    fn drop(&mut self) {
+        // Its stdin closes when `input` goes (after this): it must be running to see that.
+        self.stopping.store(true, Ordering::SeqCst);
+        self.signal(libc::SIGCONT);
+    }
+}
+
+/// What `LocalMac`'s threads share with it.
+struct LocalRun {
+    pid: Arc<std::sync::atomic::AtomicU32>,
+    id: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    frozen: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    wifi: Arc<Mutex<Option<NetJob>>>,
+    net: Net,
+    cfg: config::Mac,
+    tx: Sender<Msg>,
+}
+
+impl LocalRun {
+    fn send(&self, ev: rm1_llm::mac::Event) -> bool {
+        self.tx.send(Msg::Mac(self.id.load(Ordering::SeqCst), ev)).is_ok()
+    }
+
+    /// Wi-Fi on for the library disks (NET-1), held until frozen; Ok if there are none.
+    fn wifi_up(&self) -> Result<(), String> {
+        if self.cfg.disks_url.is_empty() {
+            return Ok(());
+        }
+        let (job, up) = self.net.up(&self.cfg.disks_url, &|s| {
+            self.send(rm1_llm::mac::Event::Status(s.into()));
+        });
+        if !self.frozen.load(Ordering::SeqCst) {
+            *self.wifi.lock().unwrap() = Some(job);
+        }
+        up
+    }
+
+    fn run(self, rx: Receiver<Vec<rm1_llm::mac::Input>>) {
+        use rm1_llm::mac::{Event, State, proto};
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut args = vec!["--dir".to_string(), self.cfg.dir.clone(), "--speed".into(), self.cfg.speed.to_string()];
+        match self.wifi_up() {
+            Ok(()) if !self.cfg.disks_url.is_empty() => args.extend(["--disks-url".to_string(), self.cfg.disks_url.clone()]),
+            Ok(()) => {}
+            Err(e) => eprintln!("rm1-llm: Mac Plus without its library disks: {e}"),
+        }
+        let spawned = Command::new(&self.cfg.emulator).args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                self.alive.store(false, Ordering::SeqCst);
+                self.send(Event::Failed(format!("Mac Plus: {}: {e}", self.cfg.emulator)));
                 return;
             }
+        };
+        self.pid.store(child.id(), Ordering::SeqCst);
+        if self.frozen.load(Ordering::SeqCst) {
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGSTOP) };
         }
-    });
-    let c = cancel.clone();
-    std::thread::spawn(move || {
-        let mut left = None;
-        loop {
-            if !matches!(child.try_wait(), Ok(None)) {
-                return;
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return };
+        std::thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let batch = proto::coalesce(first.into_iter().chain(rx.try_iter().flatten()));
+                for line in proto::lines(&batch) {
+                    if writeln!(stdin, "{line}").and_then(|()| stdin.flush()).is_err() {
+                        return;
+                    }
+                }
             }
-            if c.is_cancelled() {
-                let n = left.get_or_insert(30);
-                if *n == 0 {
-                    eprintln!("rm1-llm: rm1-minivmac didn't stop: killing it");
-                    let _ = child.kill();
-                    let _ = child.wait();
+        });
+        // The reaper: waits for it to end; once it should stop, gives it 3 s.
+        let (alive, stopping) = (self.alive.clone(), self.stopping.clone());
+        std::thread::spawn(move || {
+            let mut left = 30;
+            loop {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    alive.store(false, Ordering::SeqCst);
                     return;
                 }
-                *n -= 1;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    });
-    let mut r = std::io::BufReader::new(stdout);
-    let mut last = State::Starting;
-    loop {
-        let why = match proto::read_frame(&mut r) {
-            Ok(Some(f)) => {
-                last = f.state;
-                if send(Event::Frame(f)) {
-                    continue;
+                if stopping.load(Ordering::SeqCst) {
+                    if left == 0 {
+                        eprintln!("rm1-llm: rm1-minivmac didn't stop: killing it");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        alive.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    left -= 1;
                 }
-                return;
+                std::thread::sleep(Duration::from_millis(100));
             }
-            // An error frame said why already.
-            Ok(None) if last == State::Error => return,
-            Ok(None) => "The Mac Plus stopped".to_string(),
-            Err(e) => e,
+        });
+        let mut r = std::io::BufReader::new(stdout);
+        let mut last = State::Starting;
+        let why = loop {
+            match proto::read_frame(&mut r) {
+                Ok(Some(f)) => {
+                    last = f.state;
+                    if !self.send(Event::Frame(f)) {
+                        return;
+                    }
+                }
+                // An error frame said why already.
+                Ok(None) if last == State::Error => break None,
+                Ok(None) => break Some("The Mac Plus stopped".to_string()),
+                Err(e) => break Some(e),
+            }
         };
-        if !cancel.is_cancelled() {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Some(why) = why
+            && !self.stopping.load(Ordering::SeqCst)
+        {
             eprintln!("rm1-llm: {why}");
-            send(Event::Failed(why));
+            self.send(Event::Failed(why));
         }
-        return;
     }
 }
 
@@ -767,20 +899,34 @@ impl Platform for RealPlatform {
                         std::thread::spawn(move || mac_input(&cfg, rx));
                     }
                     rm1_llm::mac::Source::Local => {
-                        let net = self.net.clone();
-                        std::thread::spawn(move || mac_local(id, &cfg, &net, &tx, &c, rx));
+                        // MAC-20: the frozen one where it was, else a new one.
+                        match self.local.as_ref().filter(|m| m.alive.load(Ordering::SeqCst)) {
+                            Some(m) => m.thaw(id),
+                            None => self.local = Some(LocalMac::start(id, &cfg, &self.net, &tx)),
+                        }
+                        self.local_on = true;
+                        return;
                     }
                 }
                 self.mac = Some(MacLink { cancel, input });
             }
             Cmd::Input(ev) => {
-                if let Some(l) = &self.mac {
+                if self.local_on {
+                    if let Some(m) = &self.local {
+                        let _ = m.input.send(ev);
+                    }
+                } else if let Some(l) = &self.mac {
                     let _ = l.input.send(ev);
                 }
             }
             Cmd::Stop => {
                 if let Some(l) = self.mac.take() {
                     l.cancel.cancel();
+                }
+                if std::mem::take(&mut self.local_on)
+                    && let Some(m) = &self.local
+                {
+                    m.freeze();
                 }
             }
         }
@@ -1106,7 +1252,7 @@ fn run(cfg: Config) -> Res {
         mac: cfg.mac.setup(),
     };
     let net = Net::new(cfg.wifi.clone());
-    let platform = RealPlatform { cfg, net: net.clone(), tx, touch: touch_dev, keys: keys_dev, pen: pen_dev, cancels: HashMap::new(), mac: None };
+    let platform = RealPlatform { cfg, net: net.clone(), tx, touch: touch_dev, keys: keys_dev, pen: pen_dev, cancels: HashMap::new(), mac: None, local: None, local_on: false };
     let mut app = App::new(fb, platform, panel, settings);
     let mut was_active = false;
     while !SHUTDOWN.load(Ordering::SeqCst) {

@@ -393,6 +393,8 @@ struct Active {
     /// C12: the Mac has the whole screen; the id its frames come with.
     mac: Option<crate::mac::Session>,
     mac_id: u64,
+    /// MAC-19: the reading of handwriting for the Mac (its request id), and the text so far.
+    mac_read: Option<(u64, String)>,
     /// C7: the panel covers the whole screen; it was maximised for this answer's drawing once
     /// (so restoring sticks); the last drawing rendered (its SVG and image).
     max: bool,
@@ -818,6 +820,8 @@ impl<S: Screen, P: Platform> App<S, P> {
                     self.mac_open(now, source);
                 }
             }
+            // The Mac's own bar (MAC-17, MAC-19), never on the answer panel.
+            Icon::Turn | Icon::PenOn => {}
             Icon::Back if a.web.is_some() => self.web_back(now),
             Icon::Back => self.wiki_back(),
             Icon::Max => self.set_max(true),
@@ -1472,7 +1476,7 @@ impl<S: Screen, P: Platform> App<S, P> {
     }
 
     /// C12: the Mac there takes the screen (its own button: the Mac for the tablet's, the Mac
-    /// under a cloud for the network's; or Switch on the bar).
+    /// with ∞ on its screen for the network's; or Switch on the bar).
     fn mac_open(&mut self, now: Instant, source: crate::mac::Source) {
         let Some(setup) = &self.settings.mac else { return };
         let other = setup.other(source);
@@ -1525,6 +1529,14 @@ impl<S: Screen, P: Platform> App<S, P> {
                     }
                 }
                 Out::Log(l) => eprintln!("rm1-llm: {l}"),
+                Out::Read { grey, w, h } => {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.platform.start_request(id, crate::llm::Request::read_words(crate::llm::Image::Gray(grey, w, h), crate::llm::ReadFor::Mac));
+                    if let Some(a) = self.active.as_mut() {
+                        a.mac_read = Some((id, String::new()));
+                    }
+                }
                 Out::Exit => return self.mac_exit(now),
                 Out::Switch(to) => {
                     self.keep_mac_view();
@@ -1929,6 +1941,21 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     pub fn on_llm(&mut self, now: Instant, id: u64, ev: LlmEvent) {
         let Some(a) = self.active.as_mut() else { return };
+        // MAC-19: handwriting read for the Mac: typed into it when done.
+        if let Some((_, text)) = a.mac_read.as_mut().filter(|r| r.0 == id) {
+            let read = match ev {
+                LlmEvent::Text(t) => {
+                    text.push_str(&t);
+                    return;
+                }
+                LlmEvent::Done => Ok(std::mem::take(text)),
+                LlmEvent::Error(e) => Err(e),
+                _ => return,
+            };
+            a.mac_read = None;
+            self.mac_do(now, |s| s.on_read(read));
+            return;
+        }
         // C5: the reading of a web address, search words or text to type.
         if let Some(w) = a.web.as_mut().filter(|w| w.id == id && w.stage == WebStage::Reading) {
             match ev {
@@ -2206,6 +2233,7 @@ impl<S: Screen, P: Platform> App<S, P> {
             web: None,
             mac: None,
             mac_id: 0,
+            mac_read: None,
             cur_names: vec![page_name],
             trash_armed: None,
             notice: None,
@@ -2912,7 +2940,7 @@ mod tests {
         let b = button(&a, Icon::MacNet);
         let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
         let t = pen_away(&mut a, t);
-        assert!(matches!(a.platform.mac_cmds[..], [Cmd::Start(_, Source::Network)]), "the Mac under a cloud");
+        assert!(matches!(a.platform.mac_cmds[..], [Cmd::Start(_, Source::Network)]), "the ∞ Mac");
         let press = |a: &mut App<FakeScreen, FakePlatform>, t: Instant, which: BarButton| {
             let l = a.active.as_ref().unwrap().mac.as_ref().unwrap().layout().clone();
             let r = l.buttons.iter().find(|b| b.0 == which).unwrap().1;
@@ -2924,7 +2952,7 @@ mod tests {
         assert_eq!(a.platform.mac_cmds[1], Cmd::Stop, "the first Mac stops before the second starts");
         assert_eq!(a.screen.refreshes.last(), Some(&(Rect { x: 0, y: 0, w: W, h: H }, true)));
         assert!(a.active.as_ref().is_some_and(|x| x.mac_id == id2));
-        // Closed; the plain Mac button opens the tablet's, the cloud one the network's.
+        // Closed; the plain Mac button opens the tablet's, the ∞ one the network's.
         press(&mut a, t, BarButton::Close);
         let b = button(&a, Icon::Mac);
         let t = pen_tap(&mut a, t + Duration::from_secs(2), b);
@@ -2961,6 +2989,35 @@ mod tests {
         pen_tap(&mut a, t + Duration::from_secs(2), b);
         let s = a.active.as_ref().unwrap().mac.as_ref().unwrap();
         assert_eq!(s.view_prefs(), (Orientation::Landscape, 3));
+    }
+
+    #[test]
+    fn mac19_handwriting_is_read_and_typed_into_the_mac() {
+        use crate::mac::{BarButton, Cmd, Input, writing::WriteButton};
+        let mut a = app();
+        let t = trigger(&mut a, Instant::now());
+        answer(&mut a, t, "An answer.");
+        let b = button(&a, Icon::Mac);
+        let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
+        let s = a.active.as_ref().unwrap().mac.as_ref().unwrap();
+        let r = s.layout().buttons.iter().find(|b| b.0 == BarButton::Write).unwrap().1;
+        let t = pen_tap(&mut a, t, ((r.x + 10) as f32, (r.y + 10) as f32));
+        let w = a.active.as_ref().unwrap().mac.as_ref().unwrap().writing().unwrap().clone();
+        let (x, y) = ((w.ink.x + 50) as f32, (w.ink.y + 50) as f32);
+        pen(&mut a, t, (x, y), true, true);
+        pen(&mut a, t + Duration::from_millis(50), (x + 80.0, y + 20.0), true, true);
+        pen(&mut a, t + Duration::from_millis(100), (x + 80.0, y + 20.0), false, true);
+        let ty = w.buttons.iter().find(|b| b.0 == WriteButton::Type).unwrap().1;
+        let asked = a.platform.requests.len();
+        let t = pen_tap(&mut a, t + Duration::from_millis(200), ((ty.x + 10) as f32, (ty.y + 10) as f32));
+        assert_eq!(a.platform.requests.len(), asked + 1);
+        let (id, req) = a.platform.requests.last().unwrap();
+        assert_eq!(req.read_words, Some(crate::llm::ReadFor::Mac));
+        let id = *id;
+        a.on_llm(t, id, LlmEvent::Text("ok".into()));
+        a.on_llm(t, id, LlmEvent::Done);
+        let typed: Vec<Input> = a.platform.mac_cmds.iter().flat_map(|c| if let Cmd::Input(v) = c { v.clone() } else { vec![] }).filter(|i| matches!(i, Input::Type(..))).collect();
+        assert_eq!(typed, vec![Input::Type("KeyO", false), Input::Type("KeyK", false)]);
     }
 
     #[test]

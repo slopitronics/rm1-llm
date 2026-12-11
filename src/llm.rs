@@ -88,6 +88,8 @@ pub enum ReadFor {
     Web,
     /// Text to type into a box on a web page (WEB-7).
     Typing,
+    /// Text to type into the classic Mac (MAC-19).
+    Mac,
 }
 
 impl Request {

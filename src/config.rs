@@ -278,6 +278,12 @@ pub const READ_TYPING_PROMPT: &str = "The image is handwriting: text someone wan
 box on a web page. Reply with only that text, as written (fix obvious spelling), nothing else. If \
 it isn't readable, reply with a single ?.";
 
+/// C12 (MAC-19): reading handwriting to type into the classic Mac.
+pub const READ_MAC_PROMPT: &str = "The image is handwriting: text someone wants to type on a \
+computer. Reply with only that text, exactly as written: keep its capitals, punctuation and line \
+breaks, and fix only obvious slips of the pen. No quotes, no comments. If it isn't readable, \
+reply with a single ?.";
+
 impl Config {
     /// C6 (WIKI-10), C5 (WEB-1, WEB-7): this config for reading handwriting: no tools, no
     /// drawing, no thinking.
@@ -287,12 +293,14 @@ impl Config {
             crate::llm::ReadFor::Wiki => READ_WORDS_PROMPT,
             crate::llm::ReadFor::Web => READ_WEB_PROMPT,
             crate::llm::ReadFor::Typing => READ_TYPING_PROMPT,
+            crate::llm::ReadFor::Mac => READ_MAC_PROMPT,
         }
         .into();
         c.follow_up_prompt.clear();
         c.drawing.enabled = false;
         c.wikipedia.url.clear();
-        c.max_tokens = Some(64);
+        // MAC-19: a few lines of text for the Mac; a few words otherwise.
+        c.max_tokens = Some(if purpose == crate::llm::ReadFor::Mac { 512 } else { 64 });
         c.temperature = Some(0.0);
         let kw = c.request.extra.entry("chat_template_kwargs").or_insert_with(|| toml::Value::Table(toml::Table::new()));
         if let toml::Value::Table(t) = kw {

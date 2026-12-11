@@ -50,5 +50,6 @@ for t in "192.168.1.1 80" "192.168.1.25 22" "192.168.1.25 8090" "192.168.1.5 800
     probe $t && echo "FAIL: container reached $t" || echo "ok: $t blocked"
 done
 [ "$(docker inspect -f '{{.HostConfig.Runtime}}' rm1-web)" = runsc ] && echo "ok: runtime runsc (gVisor)" || echo "FAIL: not under gVisor"
+[ "$(docker inspect -f '{{.HostConfig.Init}}' rm1-web)" = true ] && echo "ok: an init reaps the browser's exited helpers" || echo "FAIL: no --init (zombie processes pile up)"
 docker exec rm1-web cat /proc/version 2>/dev/null | sed 's/^/kernel seen inside: /'
 curl -s --max-time 2 http://127.0.0.1:8091/ >/dev/null && echo "ok: service answers on :8091" || echo "FAIL: no answer on :8091"

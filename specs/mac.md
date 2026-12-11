@@ -48,11 +48,14 @@ Plain HTTP GET on the LAN, like the other services.
   `running`, `error`. If `SEQ` is too old for the service to diff against, the whole screen
   comes.
 - `/input?e=EVENTS`: comma-separated `m:X:Y` (pointer to Mac pixel X, Y), `d` / `u` (button),
-  `k:NAME:1` / `k:NAME:0` (a DOM key name such as `ArrowLeft`, `KeyQ`, `Shift`, `Meta`).
+  `k:NAME:1` / `k:NAME:0` (a DOM key name such as `ArrowLeft`, `KeyQ`, `Shift`, `Meta`),
+  `t:NAME:1` / `t:NAME:0` (MAC-19: type that key, with Shift or not, after the typed keys
+  before it). At most 200 events a request.
 
 The local emulator speaks the same over pipes (MAC-12): its stdout is a stream of `/frame`
 answers back to back (at most one every 33 ms, changes merged, `x` a multiple of 8); its stdin
-takes `EVENTS` lines.
+takes `EVENTS` lines (at most 200 events a line), and also `f`: send the whole screen next
+(MAC-20).
 
 ## Requirements
 
@@ -61,8 +64,8 @@ takes `EVENTS` lines.
   in thin pixel art, whole screen pixels a dot, so its face stays open at button size (user,
   2026-12-10: the stroked version was too black); drawn for this app, not Apple's Happy Mac
   bitmap). Pressing it gives the whole screen to the
-  Mac, painted with a full refresh: the Mac framed in the top half, a bar (status, Turn, the
-  zoom (`2×`), Plus/Net, Clean, Keys/Pad, ✕) and the keys below (MAC-17 for landscape). ✕ lets go of every key and the button, and brings back the
+  Mac, painted with a full refresh: the Mac framed in the top half, a bar (status, Turn (a phone
+  with a turning arrow), the zoom (`2×`), the other Mac's button (MAC-12), Clean, Keys/Pad, ✕) and the keys below (MAC-17 for landscape). ✕ lets go of every key and the button, and brings back the
   answer and page view as they were, redrawn cleanly. Dismissing (idle timeout, shutdown) while
   the Mac is up lets go of everything too. The service keeps the Mac running between visits
   (a game stays where it was) and closes it after 30 min without requests.
@@ -106,7 +109,7 @@ takes `EVENTS` lines.
 - **MAC-9 [H]** The service's browser can only show the configured site (other top-level
   navigations are refused) and its container can reach the public internet only: not the LAN,
   not the host (its own firewall chain `RM1MAC`, checked by `install-host.sh`). It runs under
-  gVisor, read-only, without capabilities, 2 GB and 2 CPUs at most. The tablet can't make it open
+  gVisor, read-only, without capabilities, 2 GB and 2 CPUs at most, with an init as its first process (`--init`) to reap the browser's exited helpers (zombies piled up under `mac.py`, 2026-12-11). The tablet can't make it open
   anything else: the URL is the service's, not the tablet's.
 - **MAC-10 [U]/[H]** Rates are logged: the service logs screen reads and changes per second every
   10 s; the tablet logs frames received and paints per second every 10 s while the Mac is up.
@@ -124,30 +127,49 @@ takes `EVENTS` lines.
 
 - **MAC-17 [U]** Turn on the bar turns the Mac's screen a quarter left: the tablet is held
   sideways, its buttons on the right (they stay ← → home, as pressed). In landscape the Mac
-  fills the left of the screen at the top (1536 × 1026 at 3×), the status and the full keyboard
-  under it (keys smaller than MAC-7's, ~130 × 46 px, like a Kindle DX's), and a column on the right
-  with the bar buttons (✕ top right; no Keys/Pad), the pad's eight keys and the arrows. Every key
+  fills the left of the screen at the top (1536 × 1026 at 3×), the whole keyboard under it, and a
+  column on the right with the bar buttons (✕ top right; no Keys/Pad), the status (smaller), the
+  pad's eight keys and the arrows (user, 2026-12-11: the status's line went to the keyboard). The
+  keyboard is staggered like a typewriter's (1, q, a indented ½ and ¾ key, Shift at the left of
+  z), its keys smaller than MAC-7's (~122 × 55 px, like a Kindle DX's), its bottom row (Cmd,
+  Option, Ctrl, Space, Esc, Tab) 1½ times as tall; it adds `=` and `'`. Every key
   is held as in MAC-7. Turn again goes back to portrait. Turning lets go of every key and the
   button and repaints the whole screen with a full refresh. Pen and touches map to the turned
   view; the code for each way up is its own (`layout.rs` portrait, `landscape.rs`), drawn upright
   and turned by `rotate.rs`.
-- **MAC-18 [U]** The zoom button cycles 2× → 3× → 4× → 2× (user, 2026-12-11: "why not 4x
+- **MAC-18 [U]** The zoom button cycles 2× → 3× → 4× → 2×, its label bigger as the zoom is (user, 2026-12-11: "why not 4x
   … keep the top menu always visible on top left, and compromise/truncate on the bottom"). A Mac
   that doesn't fit whole is shown through a window that starts at its top-left (the menu bar
   shows); where it fits along an axis it is centred. The window follows the pen: when the
   hovering or dragging pen comes within 10% of an edge with more Mac beyond, the window moves to
   centre it there (clamped to the Mac), and that area is repainted fast. The way up and the zoom
-  are kept for the next time the Mac opens (and across Plus/Net); `[mac] landscape` and
+  are kept for the next time the Mac opens (and across a switch between the two Macs); `[mac] landscape` and
   `[mac] zoom` are the first visit's.
+
+- **MAC-19 [U]/[H]** Write instead of type (user, 2026-12-11): ✎ on the bar (inverted while on)
+  turns the keys' place (portrait: the keys under the bar; landscape: the keyboard, the column's
+  keys stay) into a writing area, with Clear at the left, a note, and Del, Space, Return (keys,
+  held as usual) and Type at the right. The pen writes there (fingers don't; it doesn't move the
+  Mac's pointer), painted fast at most every 50 ms. Type sends the writing (black on white, a
+  margin round it) to the Spark to be read (`READ_MAC_PROMPT`: the text exactly as written,
+  capitals, punctuation and line breaks kept; no thinking; up to 512 tokens), wipes it and shows
+  `Reading your writing…`; the text then goes to the Mac as typed keys (`t:`, `typing.rs`: a US
+  keyboard, Shift for capitals and symbols, Return for line breaks, curly quotes and dashes as
+  plain ones; characters no key types are left out and named) and the note says
+  `Typed: …`. A `?` reply: `Couldn't read that: write again`; a failure: its message. The area
+  stays for the next line; ✎ again brings the keys back. Typed keys go one after another,
+  quickly, on both Macs: the emulator holds each 2 ticks with 1 between ([H], `TypeDoDue`), the
+  service 50 ms with 30 between (`KeyTimer.type`), not MAC-11's game-proof 120 ms.
 
 ### The Mac Plus on the tablet
 
 - **MAC-12 [U]/[H]** Where the Mac runs: `Local` (Mini vMac as `[mac] emulator`, default
   `/home/root/rm1-llm/rm1-minivmac`, a child process of the app) and `Network` (`[mac] url`).
   Each has its own button after an answer (user, 2026-12-11): the Mac for the tablet's, the
-  same Mac smaller under a cloud for the network's (both pixel art, one dot size); the status
+  same Mac with ∞ on its screen for the network's, Infinite Mac (user, 2026-12-11; both pixel
+  art, one dot size); the status
   row's buttons close up when there are many, so they never reach [?]. When both are there, the
-  bar also has a button naming the other (`Plus` / `Net`): it lets go of every key and the
+  bar also has the other's button (the same icons): it lets go of every key and the
   button, stops this Mac and opens that one, painted afresh ([U]). The app starts the emulator with `--dir [mac] dir --speed [mac] speed`
   (0 = a real Mac Plus, the default; 1 = 2×, …; 6 = all out) and gives it the same input as the
   service; closing the Mac closes the emulator's stdin and it turns off, writing its disks as
@@ -176,6 +198,16 @@ takes `EVENTS` lines.
   `test_macdisk.py`: listing and ranges, nothing outside the folder, nothing but GET; the
   emulator lists the library after its local disks and runs without the server; and, with the
   user's ROM present, boots the Finder from a library disk with no local disk.
+- **MAC-20 [U]/[H]** The Mac Plus is kept between visits (user, 2026-12-11), as Infinite Mac
+  keeps its own on the service: when ✕, dismissing, or switching to the network's Mac ends a
+  visit, the emulator is frozen (SIGSTOP: no CPU; its memory, ~15 MB, kept) and lets go of
+  Wi-Fi; the next visit thaws it (Wi-Fi first, for the library disks), asks for the whole screen
+  (`f`) and it carries on where it was: an open document stays open. The time it was frozen is
+  skipped, not caught up (the glue's "emulation interrupted" rule); the Mac's clock is set from
+  the tablet's. It survives the tablet's sleep, not a restart of the app (a deploy, a reboot):
+  then the next visit boots afresh, and only what was saved to its disks is kept. Mini vMac has
+  no save states; a true one (memory, 68000 and chip state to a file) would be our own work.
+  If it has stopped (an error, no ROM), the next visit starts a new one.
 - **MAC-15 [H]** Key presses are held at least 7 Mac ticks (~117 ms, `--min-hold-ticks`), with 2
   ticks between a release and the same key's next event: MAC-11's rule, kept by the emulator in
   its own time. On the tablet the emulator at 1× takes ~10% of the CPU, ~27 frames a second

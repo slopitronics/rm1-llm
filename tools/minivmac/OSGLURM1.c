@@ -24,7 +24,9 @@
 		At most one frame every FRAME_MS ms, changes merged.
 	stdin: input, one line at a time, comma-separated: m:X:Y (pointer to Mac pixel X, Y,
 		absolute), d / u (button down / up), k:NAME:1 / k:NAME:0 (a DOM key name such as
-		ArrowLeft, KeyQ, Shift, Meta). End of input (the app went away) turns the Mac off.
+		ArrowLeft, KeyQ, Shift, Meta), t:NAME:0 / t:NAME:1 (type that key, 1 = with Shift:
+		typed keys go one after another, quickly, MAC-19), f (send the whole screen next:
+		the app thawed us, MAC-20). End of input (the app went away) turns the Mac off.
 	stderr: diagnostics.
 
 	Usage: rm1-minivmac [--dir DIR] [--speed N] [--min-hold-ticks N] [--disks-url URL]
@@ -317,6 +319,54 @@ LOCALPROC KeyDoDue(void)
 	KeyQLen -= n;
 }
 
+/* MAC-19: typed keys (handwriting read by the model), one after another: Shift (if wanted) and
+   the key down for TYPE_HOLD_TICKS, then up, TYPE_GAP_TICKS before the next. */
+#define TYPEQ_SIZE 2048
+#define TYPE_HOLD_TICKS 2
+#define TYPE_GAP_TICKS 1
+typedef struct { ui3r mkc; blnr shift; } TypedKey;
+LOCALVAR TypedKey TypeQ[TYPEQ_SIZE];
+LOCALVAR int TypeHead = 0;
+LOCALVAR int TypeLen = 0;
+LOCALVAR blnr TypeIsDown = falseblnr;
+LOCALVAR ui5b TypeAt = 0;
+
+LOCALPROC TypeAdd(ui3r mkc, blnr shift)
+{
+	if (TypeLen < TYPEQ_SIZE) {
+		TypedKey *t = &TypeQ[(TypeHead + TypeLen++) % TYPEQ_SIZE];
+		t->mkc = mkc;
+		t->shift = shift;
+	}
+}
+
+LOCALPROC TypeDoDue(void)
+{
+	TypedKey *t;
+
+	if (TypeLen == 0 || (si5b)(TypeAt - TickCount) > 0) {
+		return;
+	}
+	t = &TypeQ[TypeHead];
+	if (! TypeIsDown) {
+		if (t->shift) {
+			Keyboard_UpdateKeyMap(MKC_Shift, trueblnr);
+		}
+		Keyboard_UpdateKeyMap(t->mkc, trueblnr);
+		TypeIsDown = trueblnr;
+		TypeAt = TickCount + TYPE_HOLD_TICKS;
+	} else {
+		Keyboard_UpdateKeyMap(t->mkc, falseblnr);
+		if (t->shift && ! KeyDown[MKC_Shift]) {
+			Keyboard_UpdateKeyMap(MKC_Shift, falseblnr);
+		}
+		TypeIsDown = falseblnr;
+		TypeAt = TickCount + TYPE_GAP_TICKS;
+		TypeHead = (TypeHead + 1) % TYPEQ_SIZE;
+		--TypeLen;
+	}
+}
+
 LOCALPROC DoInputLine(char *line)
 {
 	char *tok;
@@ -350,6 +400,21 @@ LOCALPROC DoInputLine(char *line)
 					fprintf(stderr, "rm1-minivmac: unknown key %s\n", name);
 				}
 			}
+		} else if (tok[0] == 't' && tok[1] == ':') {
+			char *name = tok + 2;
+			char *colon = strrchr(name, ':');
+			int mkc;
+			if (colon != NULL) {
+				*colon = 0;
+				mkc = MacKeyCode(name);
+				if (mkc >= 0) {
+					TypeAdd((ui3r)mkc, colon[1] == '1');
+				} else {
+					fprintf(stderr, "rm1-minivmac: unknown key %s\n", name);
+				}
+			}
+		} else if (0 == strcmp(tok, "f")) {
+			NeedWholeScreenDraw = trueblnr;
 		} else {
 			fprintf(stderr, "rm1-minivmac: bad input %s\n", tok);
 		}
@@ -1156,6 +1221,7 @@ label_retry:
 	(void) CheckDateTime();
 	++TickCount;
 	KeyDoDue();
+	TypeDoDue();
 	OnTrueTime = TrueEmulatedTime;
 }
 

@@ -79,6 +79,8 @@ class Screen:
                     self.button = ev[0] == "d"
                     if self.button:
                         self._dot()
+                elif ev[0] == "t":
+                    pass
                 elif ev[2]:
                     self.held.add(ev[1])
                 else:
@@ -126,6 +128,8 @@ def parse(e: str):
             out.append((p[0],))
         elif p[0] == "k":
             out.append(("k", p[1], p[2] == "1"))
+        elif p[0] == "t":
+            out.append(("t", p[1], p[2] == "1"))  # MAC-19: logged only
         else:
             raise ValueError(tok)
     return out

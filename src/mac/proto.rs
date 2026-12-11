@@ -19,9 +19,21 @@ pub enum Input {
     /// The mouse button down (true) or up.
     Button(bool),
     Key(&'static str, bool),
+    /// MAC-19: type this key (with Shift if true), after the typed keys before it.
+    Type(&'static str, bool),
+    /// MAC-20: send the whole screen next (the Mac Plus, thawed: the tablet has nothing).
+    Refresh,
 }
 
-/// `/input?e=` value: `m:X:Y`, `d`, `u`, `k:NAME:1|0`, comma-separated. The names are ours
+/// At most this many events to a line (the emulator reads lines of up to 4 KB).
+const LINE_EVENTS: usize = 200;
+
+/// `events` as `encode`d lines of at most `LINE_EVENTS` events each.
+pub fn lines(events: &[Input]) -> Vec<String> {
+    events.chunks(LINE_EVENTS).map(encode).collect()
+}
+
+/// `/input?e=` value: `m:X:Y`, `d`, `u`, `k:NAME:1|0`, `t:NAME:1|0` (typed, 1 = with Shift), comma-separated. The names are ours
 /// (letters, digits): nothing to escape.
 pub fn encode(events: &[Input]) -> String {
     let mut s = String::new();
@@ -33,6 +45,8 @@ pub fn encode(events: &[Input]) -> String {
             Input::Move { x, y } => write!(s, "m:{x}:{y}").unwrap(),
             Input::Button(down) => s.push(if down { 'd' } else { 'u' }),
             Input::Key(k, down) => write!(s, "k:{k}:{}", u8::from(down)).unwrap(),
+            Input::Type(k, shift) => write!(s, "t:{k}:{}", u8::from(shift)).unwrap(),
+            Input::Refresh => s.push('f'),
         }
     }
     s
@@ -193,6 +207,13 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac19_typed_keys_and_lines() {
+        assert_eq!(encode(&[Input::Type("KeyA", true), Input::Type("Space", false), Input::Refresh]), "t:KeyA:1,t:Space:0,f");
+        let many = vec![Input::Type("KeyA", false); 450];
+        assert_eq!(lines(&many).iter().map(|l| l.split(',').count()).collect::<Vec<_>>(), [200, 200, 50]);
+    }
 
     #[test]
     fn mac5_encode_and_coalesce() {

@@ -8,7 +8,7 @@ Requires=docker.service
 [Service]
 ExecStartPre=/usr/local/lib/rm1-mac/firewall.sh
 ExecStartPre=-/usr/bin/docker rm -f rm1-mac
-ExecStart=/usr/bin/docker run --rm --name rm1-mac --runtime=runsc \
+ExecStart=/usr/bin/docker run --rm --init --name rm1-mac --runtime=runsc \
     --network rm1mac -p 8093:8093 \
     -v /usr/local/lib/rm1-mac/resolv.conf:/etc/resolv.conf:ro -v @HERE@:/app:ro \
     -v rm1-mac-profile:/profile \

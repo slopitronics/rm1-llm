@@ -17,6 +17,25 @@ class KeyTimer:
         self.ready: dict[str, float] = {}  # key → earliest time its next event may happen
         self.heap: list[tuple[float, int, str, bool]] = []
         self.n = itertools.count()  # keeps events of the same time in arrival order
+        self.typing = 0.0  # MAC-19: when the next typed key may go down
+
+    def type(self, now: float, key: str, shift: bool, hold: float = 0.05, gap: float = 0.03):
+        """MAC-19: a typed key (handwriting read by the model): one after another, Shift (if
+        wanted) and the key down for `hold`, then up, `gap` before the next typed key."""
+        keys = [key] + (["Shift"] if shift else [])
+        t = max([now, self.typing] + [self.ready.get(k, 0.0) for k in keys])
+        if shift:
+            self._push(t, "Shift", True)
+        self._push(t, key, True)
+        self._push(t + hold, key, False)
+        if shift:
+            self._push(t + hold, "Shift", False)
+        self.typing = t + hold + gap
+        for k in keys:
+            self.ready[k] = self.typing
+
+    def _push(self, due: float, key: str, down: bool):
+        heapq.heappush(self.heap, (due, next(self.n), key, down))
 
     def add(self, now: float, key: str, down: bool):
         due = max(now, self.ready.get(key, 0.0))
@@ -37,3 +56,4 @@ class KeyTimer:
     def clear(self):
         self.ready.clear()
         self.heap.clear()
+        self.typing = 0.0

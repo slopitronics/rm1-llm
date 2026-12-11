@@ -13,7 +13,8 @@ Protocol (plain HTTP GET, LAN only):
                            row by row, each row padded to whole bytes, MSB first, 1 = black.
                            rw = 0: nothing new (only "state"/"msg" may have changed).
     /input?e=EVENTS        comma-separated: m:X:Y (pointer to Mac pixel X, Y), d / u (button
-                           down / up), k:KEY:1 / k:KEY:0 (KEY, a DOM key name, down / up).
+                           down / up), k:KEY:1 / k:KEY:0 (KEY, a DOM key name, down / up),
+                           t:KEY:1 / t:KEY:0 (MAC-19: type KEY, with Shift or not, one after another).
     /                      "rm1-mac" (health check)
 
 The page starts on the first /frame and keeps running between visits (a game stays where it was
@@ -94,6 +95,8 @@ def parse_events(e: str) -> list[tuple]:
             out.append((p[0],))
         elif p[0] == "k" and len(p) == 3 and p[2] in ("0", "1") and 0 < len(p[1]) <= 12:
             out.append(("k", p[1], p[2] == "1"))
+        elif p[0] == "t" and len(p) == 3 and p[2] in ("0", "1") and 0 < len(p[1]) <= 12:
+            out.append(("t", p[1], p[2] == "1"))  # MAC-19: typed, 1 = with Shift
         else:
             raise ValueError(f"bad event {tok!r}")
     return out
@@ -299,6 +302,8 @@ class Mac:
                 page.mouse.down()
             elif ev[0] == "u":
                 page.mouse.up()
+            elif ev[0] == "t":
+                self.keys.type(time.monotonic(), ev[1], ev[2])
             else:
                 self.keys.add(time.monotonic(), ev[1], ev[2])
         self.press_due(page)

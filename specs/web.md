@@ -15,7 +15,7 @@ Decided by the user, 2026-12-07:
 | Where | What |
 |---|---|
 | `tools/web/browse.py` | The renderer: Playwright, sessions, screens as 4-bit PNGs, taps, typing, back. |
-| `tools/web/Dockerfile`, `rm1-web.service`, `firewall.sh`, `install-host.sh` | The sandbox: gVisor (`runsc`), a bridge (`br-rm1web`) whose traffic to private ranges and to the host is dropped, read-only root, no capabilities, 2 GB, 512 processes. `sudo tools/web/install-host.sh` installs or updates it and checks the isolation. |
+| `tools/web/Dockerfile`, `rm1-web.service`, `firewall.sh`, `install-host.sh` | The sandbox: gVisor (`runsc`), a bridge (`br-rm1web`) whose traffic to private ranges and to the host is dropped, read-only root, no capabilities, 2 GB, 512 processes, an init (`--init`) reaping exited browser helpers. `sudo tools/web/install-host.sh` installs or updates it and checks the isolation. |
 | `src/web.rs` | The tablet's client: jobs, the protocol, decoding. |
 | `src/app.rs` | The 🌐 button and the flow (`WebState`). |
 

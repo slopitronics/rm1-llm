@@ -1,4 +1,4 @@
-"""rm1-minivmac end to end, with our own test ROM (specs/mac.md MAC-12..15).
+"""rm1-minivmac end to end, with our own test ROM (specs/mac.md MAC-12..15, MAC-19, MAC-20).
 
 Needs the host build: tools/minivmac/build.sh host (the tests skip without it).
 
@@ -139,6 +139,40 @@ class MiniVMac(unittest.TestCase):
         self.assertIn("unknown key NoSuchKey", err)
         self.assertIn("bad input zz", err)
         self.assertGreater(len(frames), 5)
+
+    def test_mac19_typed_keys_are_taken(self):
+        self.write_rom()
+        _, err, code = run(self.folder, [(0.2, "t:KeyH:1,t:KeyI:0,t:Enter:0,t:Nope:0")], 0.6)
+        self.assertEqual(code, 0)
+        self.assertIn("unknown key Nope", err)
+        self.assertNotIn("KeyH", err)
+
+    def test_mac20_frozen_and_thawed_it_carries_on_and_f_sends_the_whole_screen(self):
+        import signal
+        self.write_rom()
+        p = subprocess.Popen([BINARY, "--dir", self.folder], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        frames = []
+        t = threading.Thread(target=read_frames, args=(p.stdout, frames))
+        t.start()
+        time.sleep(0.6)
+        p.send_signal(signal.SIGSTOP)
+        time.sleep(0.3)
+        n = len(frames)
+        time.sleep(1.5)
+        self.assertEqual(len(frames), n, "no frames while frozen")
+        p.send_signal(signal.SIGCONT)
+        p.stdin.write(b"f\n")
+        p.stdin.flush()
+        time.sleep(0.6)
+        after = frames[n:]
+        # Carries on at its pace (no rush to catch up the lost time), and one frame is whole.
+        self.assertTrue(0 < len(after) <= 0.6 * 32 + 2, len(after))
+        self.assertTrue(any((h["x"], h["y"], h["rw"], h["rh"]) == (0, 0, 512, 342) for h, _ in after))
+        p.stdin.close()
+        p.wait(timeout=5)
+        t.join()
+        p.stdout.close()
 
 
 if __name__ == "__main__":

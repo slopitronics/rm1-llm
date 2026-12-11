@@ -17,11 +17,11 @@ pub struct Key {
     pub sticky: bool,
 }
 
-const fn key(label: &'static str, sends: &'static [&'static str]) -> Key {
+pub(super) const fn key(label: &'static str, sends: &'static [&'static str]) -> Key {
     Key { label, sends, sticky: false }
 }
 
-const fn sticky(label: &'static str, send: &'static [&'static str]) -> Key {
+pub(super) const fn sticky(label: &'static str, send: &'static [&'static str]) -> Key {
     Key { label, sends: send, sticky: true }
 }
 
@@ -58,6 +58,8 @@ pub enum BarButton {
     Turn,
     /// MAC-18: 2× → 3× → 4×.
     Zoom,
+    /// MAC-19: write instead of type.
+    Write,
 }
 
 const UP: &str = "ArrowUp";
@@ -121,13 +123,16 @@ pub struct Layout {
     pub orientation: Orientation,
     /// The Mac's box, zoom and visible window.
     pub view: Viewport,
-    /// Where the status text goes.
+    /// Where the status text goes, and its size (times the bar's font).
     pub status: Rect,
+    pub status_scale: f32,
     /// Black lines between the parts.
     pub rules: Vec<Rect>,
     pub buttons: Vec<(BarButton, Rect)>,
     /// What a change of board repaints, and the keys of the board shown.
     pub pad: Rect,
+    /// MAC-19: what the writing area covers (the keys under the bar; landscape: the keyboard).
+    pub write: Rect,
     pub keys: Vec<(Key, Rect)>,
 }
 
@@ -205,9 +210,11 @@ fn portrait(spec: &Spec) -> Layout {
         orientation: Orientation::Portrait,
         view: Viewport::new(area, spec.mac_size, spec.zoom),
         status,
+        status_scale: 1.0,
         rules: vec![Rect { h: 4, ..bar }],
         buttons,
         pad,
+        write: pad,
         keys: Vec::new(),
     };
     l.set_board(spec.board);
@@ -260,7 +267,7 @@ pub(super) mod tests {
 
     pub(in crate::mac) fn spec(mac_size: (u32, u32), screen: (u32, u32)) -> Spec {
         use BarButton::*;
-        Spec { screen, mac_size, icon: 88, board: super::Board::Pad, buttons: vec![Close, Board, Clean, Switch, Zoom, Turn], zoom: 2 }
+        Spec { screen, mac_size, icon: 88, board: super::Board::Pad, buttons: vec![Close, Board, Clean, Switch, Zoom, Turn, Write], zoom: 2 }
     }
 
     fn rm1() -> Layout {

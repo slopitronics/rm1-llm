@@ -46,6 +46,21 @@ class KeyTimerTest(unittest.TestCase):
         self.assertEqual(k.due(0.02), [("ArrowUp", True), ("ArrowRight", True)])
         self.assertEqual(k.due(0.12), [("ArrowUp", False)])
 
+    def test_mac19_typed_keys_go_one_after_another(self):
+        k = KeyTimer()
+        k.type(0.0, "KeyH", True)
+        k.type(0.0, "KeyI", False)
+        k.type(0.0, "KeyI", False)
+        got = []
+        while k.next_at() is not None:
+            t = k.next_at()
+            got += [(round(t, 2), e) for e in k.due(t)]
+        self.assertEqual(got, [
+            (0.0, ("Shift", True)), (0.0, ("KeyH", True)), (0.05, ("KeyH", False)), (0.05, ("Shift", False)),
+            (0.08, ("KeyI", True)), (0.13, ("KeyI", False)),
+            (0.16, ("KeyI", True)), (0.21, ("KeyI", False)),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

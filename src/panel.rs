@@ -71,7 +71,7 @@ pub struct View {
     pub claude: Option<bool>,
     /// C12: show the Mac button (the Mac Plus on the tablet, MAC-12).
     pub mac_button: bool,
-    /// C12: show the Mac-under-a-cloud button (Infinite Mac over the network).
+    /// C12: show the ∞-Mac button (Infinite Mac over the network).
     pub mac_net_button: bool,
     /// C5 (WEB-4): a web page screen, filling `web_area`.
     pub web: Option<std::sync::Arc<Drawing>>,
@@ -210,27 +210,33 @@ impl Panel {
         out
     }
 
-    /// C12: `text` in black, centred in `r` or from its left edge (cut short with "…" to fit),
-    /// into a grey image `w × h`.
-    pub fn draw_label(&self, img: &mut [u8], w: usize, h: usize, r: Rect, text: &str, centred: bool) {
+    /// C12: `text` in black, `scale` times the panel's size, centred in `r` or from its left
+    /// edge (cut short with "…" to fit), into a grey image `w × h`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_label(&self, img: &mut [u8], w: usize, h: usize, r: Rect, text: &str, centred: bool, scale: f32) {
+        let size = self.size * scale;
         let mut t = text.to_string();
-        while self.measure(&t) > r.w as f32 && t.chars().count() > 1 {
+        while self.measure_at(&t, size) > r.w as f32 && t.chars().count() > 1 {
             t.pop();
             t.pop();
             t.push('…');
         }
-        let x = if centred { r.x as f32 + (r.w as f32 - self.measure(&t)) / 2.0 } else { r.x as f32 };
-        let s = self.scaled();
+        let x = if centred { r.x as f32 + (r.w as f32 - self.measure_at(&t, size)) / 2.0 } else { r.x as f32 };
+        let s = self.font.as_scaled(PxScale::from(size));
         let baseline = r.y as f32 + (r.h as f32 + s.ascent() + s.descent()) / 2.0;
-        self.draw_line(img, w, h, x, baseline, &t, 0);
+        self.draw_line_at(img, (w, h), x, baseline, &t, 0, size);
     }
 
     pub fn measure(&self, text: &str) -> f32 {
+        self.measure_at(text, self.size)
+    }
+
+    fn measure_at(&self, text: &str, size: f32) -> f32 {
         let mut w = 0.0;
         let mut prev = None;
         for ch in text.chars() {
             let (fi, font, id) = self.pick(ch);
-            let s = font.as_scaled(PxScale::from(self.size));
+            let s = font.as_scaled(PxScale::from(size));
             if let Some((pf, p)) = prev {
                 if pf == fi {
                     w += s.kern(p, id);
@@ -414,17 +420,22 @@ impl Panel {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_line(&self, img: &mut [u8], w: usize, h: usize, x: f32, baseline: f32, text: &str, ink: u8) {
+        self.draw_line_at(img, (w, h), x, baseline, text, ink, self.size);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line_at(&self, img: &mut [u8], (w, h): (usize, usize), x: f32, baseline: f32, text: &str, ink: u8, size: f32) {
         let mut caret = x;
         let mut prev = None;
         for ch in text.chars() {
             let (fi, font, id) = self.pick(ch);
-            let s = font.as_scaled(PxScale::from(self.size));
+            let s = font.as_scaled(PxScale::from(size));
             if let Some((pf, p)) = prev {
                 if pf == fi {
                     caret += s.kern(p, id);
                 }
             }
-            let glyph = id.with_scale_and_position(self.size, point(caret, baseline));
+            let glyph = id.with_scale_and_position(size, point(caret, baseline));
             caret += s.h_advance(id);
             prev = Some((fi, id));
             let Some(outline) = font.outline_glyph(glyph) else { continue };
@@ -451,8 +462,9 @@ pub enum Icon {
     Hide,
     /// Circled up chevron: show the panel again.
     Show,
-    /// Circled pencil: write a follow-up question (CV-6).
+    /// Circled pencil: write a follow-up question (CV-6). MAC-19: inverted while writing.
     Pen,
+    PenOn,
     /// Circled bin: delete this page's saved questions (CV-17).
     Trash,
     /// Circled arrow (↻): ask about the page again (CV-19).
@@ -473,8 +485,10 @@ pub enum Icon {
     Back,
     /// A smiling computer: the classic Mac (C12), on the tablet.
     Mac,
-    /// A smaller one under a cloud: the Mac over the network (C12).
+    /// The same with ∞ on its screen: the Mac over the network, Infinite Mac (C12).
     MacNet,
+    /// A phone with a turning arrow: the Mac's screen turns (MAC-17).
+    Turn,
     /// Text buttons of the writing sub-panel.
     Clear,
     Cancel,
@@ -518,28 +532,51 @@ const MAC_PIXELS: [&str; 19] = [
     "################",
 ];
 
-/// The network Mac's button: a cloud over a smaller Mac, the same dot size as `MAC_PIXELS` at
-/// button size.
+/// The network Mac's button: the same Mac with ∞ on its screen (Infinite Mac).
 const MAC_NET_PIXELS: [&str; 19] = [
-    "......###.......",
-    "....##...#.##...",
-    "..##......#..#..",
-    ".#............#.",
-    "#..............#",
     ".##############.",
-    "................",
-    "...##########...",
-    "..#..........#..",
-    "..#.########.#..",
-    "..#.#......#.#..",
-    "..#.#.#..#.#.#..",
-    "..#.#......#.#..",
-    "..#.#.#..#.#.#..",
-    "..#.#..##..#.#..",
-    "..#.########.#..",
-    "..#..........#..",
-    "..#.#...####.#..",
-    "..############..",
+    "#..............#",
+    "#.############.#",
+    "#.#..........#.#",
+    "#.#..........#.#",
+    "#.#..##..##..#.#",
+    "#.#.#..##..#.#.#",
+    "#.#.#..##..#.#.#",
+    "#.#..##..##..#.#",
+    "#.#..........#.#",
+    "#.#..........#.#",
+    "#.############.#",
+    "#..............#",
+    "#..............#",
+    "#.##.....#####.#",
+    "#..............#",
+    "################",
+    "#..............#",
+    "################",
+];
+
+/// MAC-17: the Mac's Turn button: a phone with an arrow turning over it, as phones show
+/// screen rotation.
+const TURN_PIXELS: [&str; 19] = [
+    ".....#####......",
+    "...##.....##....",
+    "..#.........#...",
+    ".#...........#..",
+    ".#...........#..",
+    ".............#..",
+    "...#######...#..",
+    "...#.....#.#####",
+    "...#.###.#..###.",
+    "...#.....#...#..",
+    "...#.....#......",
+    "...#.....#......",
+    "...#.....#......",
+    "...#.....#......",
+    "...#.....#......",
+    "...#.....#......",
+    "...#..#..#......",
+    "...#.....#......",
+    "...#######......",
 ];
 
 /// Is the point (dx, dy) from the centre of a circle whose inside is `inner` in radius on a
@@ -567,7 +604,7 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
         Icon::Hide => &[((-1.0, -0.4), (0.0, 0.5)), ((0.0, 0.5), (1.0, -0.4))],
         Icon::Show => &[((-1.0, 0.4), (0.0, -0.5)), ((0.0, -0.5), (1.0, 0.4))],
         // A pencil writing on a line.
-        Icon::Pen => &[((-0.7, 0.6), (0.9, -1.0)), ((-1.1, 1.1), (0.4, 1.1))],
+        Icon::Pen | Icon::PenOn => &[((-0.7, 0.6), (0.9, -1.0)), ((-1.1, 1.1), (0.4, 1.1))],
         // Lid with handle, tapered body.
         Icon::Trash => &[
             ((-1.0, -0.7), (1.0, -0.7)),
@@ -606,8 +643,8 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
             ((0.0, -0.4), (0.55, 0.8)),
             ((0.55, 0.8), (1.0, -0.7)),
         ],
-        // C12: pixel grids instead (MAC_PIXELS, MAC_NET_PIXELS).
-        Icon::Mac | Icon::MacNet => &[],
+        // C12: pixel grids instead (MAC_PIXELS, MAC_NET_PIXELS, TURN_PIXELS).
+        Icon::Mac | Icon::MacNet | Icon::Turn => &[],
         // A four-point sparkle (C11).
         Icon::Claude | Icon::ClaudeOn => &[
             ((0.0, -1.25), (0.28, -0.28)),
@@ -691,9 +728,10 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
             }) || match icon {
                 Icon::Mac => grid_pixel(&MAC_PIXELS, dx, dy, rad - stroke),
                 Icon::MacNet => grid_pixel(&MAC_NET_PIXELS, dx, dy, rad - stroke),
+                Icon::Turn => grid_pixel(&TURN_PIXELS, dx, dy, rad - stroke),
                 _ => false,
             };
-            if icon == Icon::ClaudeOn {
+            if icon == Icon::ClaudeOn || icon == Icon::PenOn {
                 // CL-1: switched on: a white sparkle in a black disc.
                 img[i] = if glyph && !ring { 255 } else { 0 };
             } else if ring || glyph {
@@ -744,6 +782,13 @@ mod tests {
     }
 
     #[test]
+    fn mac12_pixel_icons_are_whole_grids() {
+        for g in [&MAC_PIXELS, &MAC_NET_PIXELS, &TURN_PIXELS] {
+            assert!(g.iter().all(|r| r.len() == g[0].len() && r.bytes().all(|b| b == b'#' || b == b'.')), "{g:?}");
+        }
+    }
+
+    #[test]
     fn mac12_all_the_buttons_fit_the_status_row() {
         let p = Panel::new(test_font(), 48.0, 40, 1404, 1872).unwrap();
         let v = View { pen: true, question: true, ask: true, trash: true, claude: Some(false), wiki: true, web_button: true, mac_button: true, mac_net_button: true, max: Some(false), ..View::default() };
@@ -764,7 +809,7 @@ mod tests {
     #[ignore]
     fn icon_sheet() {
         let Ok(out) = std::env::var("RM1_ICONS") else { return };
-        let icons = [Icon::Close, Icon::Pen, Icon::Wiki, Icon::Web, Icon::Mac, Icon::MacNet, Icon::Claude, Icon::ClaudeOn, Icon::Trash];
+        let icons = [Icon::Close, Icon::Pen, Icon::Wiki, Icon::Web, Icon::Mac, Icon::MacNet, Icon::Turn, Icon::Claude, Icon::ClaudeOn, Icon::Trash];
         let d = 88usize;
         let (w, h) = (d * icons.len() + 8 * (icons.len() + 1), d + 16);
         let mut img = vec![255u8; w * h];

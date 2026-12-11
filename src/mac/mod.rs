@@ -11,8 +11,10 @@ mod landscape;
 pub mod layout;
 pub mod proto;
 pub mod rotate;
+pub mod typing;
 pub mod screen;
 pub mod viewport;
+pub mod writing;
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -24,6 +26,7 @@ pub use layout::{BarButton, Board, Key, Layout};
 pub use rotate::{Orientation, Rotation};
 pub use proto::{Frame, Input, State};
 use screen::MacScreen;
+use writing::{WriteButton, Writing};
 
 /// MAC-12: where the Mac runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +46,12 @@ impl Source {
         }
     }
 
-    /// The bar button that switches to it.
-    pub fn short(self) -> &'static str {
+    /// Its button (on the answer panel, and the bar's Switch): the plain Mac for the tablet's,
+    /// the Mac with ∞ for the network's.
+    pub fn icon(self) -> Icon {
         match self {
-            Source::Local => "Plus",
-            Source::Network => "Net",
+            Source::Local => Icon::Mac,
+            Source::Network => Icon::MacNet,
         }
     }
 }
@@ -109,17 +113,21 @@ pub enum Out {
     Exit,
     /// MAC-12: stop this Mac and open the one there instead.
     Switch(Source),
+    /// MAC-19: have this handwriting read (grey, w × h); the text goes to `on_read`.
+    Read { grey: Vec<u8>, w: u32, h: u32 },
 }
 
 /// Text drawing, which the answer panel's fonts provide.
 pub trait Labels {
-    /// Draw `text` in black into a grey image `w × h`: centred in `r`, or from its left edge.
-    fn label(&self, img: &mut [u8], w: usize, h: usize, r: Rect, text: &str, centred: bool);
+    /// Draw `text` in black, `scale` times the usual size, into a grey image `w × h`: centred
+    /// in `r`, or from its left edge.
+    #[allow(clippy::too_many_arguments)]
+    fn label(&self, img: &mut [u8], w: usize, h: usize, r: Rect, text: &str, centred: bool, scale: f32);
 }
 
 impl Labels for crate::panel::Panel {
-    fn label(&self, img: &mut [u8], w: usize, h: usize, r: Rect, text: &str, centred: bool) {
-        self.draw_label(img, w, h, r, text, centred);
+    fn label(&self, img: &mut [u8], w: usize, h: usize, r: Rect, text: &str, centred: bool, scale: f32) {
+        self.draw_label(img, w, h, r, text, centred, scale);
     }
 }
 
@@ -168,6 +176,9 @@ enum Hold {
     Mouse,
     /// A palm, or a touch off anything: ignored until it lifts.
     Nothing,
+    /// MAC-19: a button of the writing area (acts when lifted over it), or the pen writing.
+    Write(WriteButton),
+    Ink,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -213,6 +224,11 @@ pub struct Session {
     pointer: Option<(u16, u16)>,
     last_move: Option<Instant>,
     move_due: Option<(u16, u16)>,
+    // --- MAC-19
+    writing: Option<Writing>,
+    /// Ink drawn and not yet painted, and when it last was.
+    ink_dirty: Option<Rect>,
+    last_ink: Option<Instant>,
     // --- MAC-10
     frames: u32,
     paints: u32,
@@ -254,6 +270,9 @@ impl Session {
             pointer: None,
             last_move: None,
             move_due: None,
+            writing: None,
+            ink_dirty: None,
+            last_ink: None,
             frames: 0,
             paints: 0,
             since: now,
@@ -263,6 +282,11 @@ impl Session {
     /// Where things are, in the upright view (`rotation()` turns it to the screen).
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// MAC-19: the writing area, while it's up.
+    pub fn writing(&self) -> Option<&Writing> {
+        self.writing.as_ref()
     }
 
     pub fn rotation(&self) -> Rotation {
@@ -279,6 +303,12 @@ impl Session {
         let mac_size = self.mac.as_ref().map_or(DEFAULT_SIZE, MacScreen::size);
         let spec = layout::Spec { screen: self.rotation.view_size(), mac_size, icon: self.icon, board: self.board, buttons: bar_buttons(self.other), zoom: self.zoom };
         self.layout = Layout::new(&spec, self.rotation.orientation);
+        // MAC-19: the writing area moves with it (what was written goes).
+        if let Some(w) = &mut self.writing {
+            let (reading, note) = (w.reading, std::mem::take(&mut w.note));
+            *w = Writing::new(self.layout.write, self.icon);
+            (w.reading, w.note) = (reading, note);
+        }
     }
 
     /// A paint of view rectangle `r`, on the screen.
@@ -380,6 +410,7 @@ impl Session {
             out.push(Out::Send(self.move_to(now, p)));
         }
         self.draw(now, &mut out);
+        self.ink_paint(now, true, &mut out);
         let secs = now.duration_since(self.since).as_secs_f32();
         if now.duration_since(self.since) >= LOG_EVERY {
             if self.frames > 0 || self.paints > 0 {
@@ -503,6 +534,9 @@ impl Session {
                         return out;
                     }
                 }
+                Hold::Write(b) if self.writing.as_ref().and_then(|w| w.button_at(t.at.0, t.at.1)) == Some(b) => {
+                    out.extend(self.press_write(b));
+                }
                 _ => {}
             }
         }
@@ -510,7 +544,16 @@ impl Session {
             match self.tracks.get(&id).map(|t| t.hold) {
                 Some(hold) => {
                     let hold = match hold {
-                        Hold::Key(_) => Hold::Key(self.layout.key_at(at.0, at.1).filter(|k| !k.sticky)),
+                        Hold::Key(_) => Hold::Key(self.key_at(at.0, at.1).filter(|k| !k.sticky)),
+                        Hold::Ink => {
+                            if let Some(w) = &mut self.writing {
+                                let r = w.ink;
+                                let p = (at.0.clamp(r.x as f32, (r.x + r.w) as f32 - 1.0), at.1.clamp(r.y as f32, (r.y + r.h) as f32 - 1.0));
+                                let d = w.extend(p);
+                                self.ink_dirty = Some(screen::union(self.ink_dirty, d));
+                            }
+                            hold
+                        }
                         Hold::Mouse => {
                             let p = self.layout.to_mac_clamped(at.0, at.1);
                             if self.pointer != Some(p) {
@@ -528,7 +571,15 @@ impl Session {
                         Hold::Nothing
                     } else if let Some(b) = self.layout.button_at(at.0, at.1) {
                         Hold::Button(b)
-                    } else if let Some(k) = self.layout.key_at(at.0, at.1) {
+                    } else if let Some(b) = self.writing.as_ref().and_then(|w| w.button_at(at.0, at.1)) {
+                        Hold::Write(b)
+                    } else if id == PEN
+                        && let Some(w) = self.writing.as_mut().filter(|w| layout::contains(w.ink, at.0, at.1))
+                    {
+                        let d = w.start(at);
+                        self.ink_dirty = Some(screen::union(self.ink_dirty, d));
+                        Hold::Ink
+                    } else if let Some(k) = self.key_at(at.0, at.1) {
                         if k.sticky {
                             // MAC-7: tap a modifier for the next key; tap again to drop it.
                             match self.latched.iter().position(|l| *l == k) {
@@ -561,6 +612,81 @@ impl Session {
             out.insert(0, Out::Send(ev));
         }
         self.status_paint(&mut out);
+        self.ink_paint(now, false, &mut out);
+        out
+    }
+
+    /// The key at (x, y): MAC-19: while writing, the writing area's own, none of those it covers.
+    fn key_at(&self, x: f32, y: f32) -> Option<Key> {
+        if let Some(w) = &self.writing {
+            if let Some(k) = w.key_at(x, y) {
+                return Some(k);
+            }
+            if layout::contains(w.area, x, y) {
+                return None;
+            }
+        }
+        self.layout.key_at(x, y)
+    }
+
+    /// MAC-19: paint new ink (fast), at most every 50 ms, or now if `due`.
+    fn ink_paint(&mut self, now: Instant, due: bool, out: &mut Vec<Out>) {
+        const EVERY: Duration = Duration::from_millis(50);
+        if let Some(r) = self.ink_dirty
+            && (due || self.last_ink.is_none_or(|t| now.duration_since(t) >= EVERY))
+        {
+            self.ink_dirty = None;
+            self.last_ink = Some(now);
+            out.push(self.paint(r, Wave::Fast));
+        }
+    }
+
+    /// MAC-19: Clear wipes the writing; Type has it read (the text comes to `on_read`).
+    fn press_write(&mut self, b: WriteButton) -> Vec<Out> {
+        let Some(w) = &mut self.writing else { return Vec::new() };
+        let mut out = Vec::new();
+        if b == WriteButton::Type {
+            if w.reading {
+                return out;
+            }
+            let Some((grey, iw, ih)) = w.image() else { return out };
+            w.reading = true;
+            w.note = "Reading your writing…".into();
+            let r = w.note_rect;
+            out.push(Out::Read { grey, w: iw, h: ih });
+            out.push(self.paint(r, Wave::Clean));
+        }
+        let w = self.writing.as_mut().unwrap();
+        w.strokes.clear();
+        let r = w.ink;
+        self.ink_dirty = None;
+        out.push(self.paint(r, Wave::Clean));
+        out
+    }
+
+    /// MAC-19: what the model read (or why it couldn't): typed into the Mac, and shown.
+    pub fn on_read(&mut self, read: Result<String, String>) -> Vec<Out> {
+        let Some(w) = &mut self.writing else { return Vec::new() };
+        let mut out = Vec::new();
+        w.reading = false;
+        w.note = match read {
+            Ok(t) => {
+                let t = t.trim();
+                if t.is_empty() || t == "?" {
+                    "Couldn't read that: write again".into()
+                } else {
+                    let (keys, missing) = typing::keys_for(t);
+                    if !keys.is_empty() {
+                        out.push(Out::Send(keys));
+                    }
+                    let shown = t.replace('\n', " ⏎ ");
+                    if missing.is_empty() { format!("Typed: {shown}") } else { format!("Typed: {shown} (no key for {missing})") }
+                }
+            }
+            Err(e) => e,
+        };
+        let r = w.note_rect;
+        out.push(self.paint(r, Wave::Clean));
         out
     }
 
@@ -633,6 +759,19 @@ impl Session {
                 self.ghosts = false;
                 vec![self.paint_all()]
             }
+            BarButton::Write => {
+                // MAC-19: the writing area over the keys, or the keys back.
+                let mut out = self.release_all();
+                self.latched.clear();
+                self.ink_dirty = None;
+                self.writing = match self.writing {
+                    Some(_) => None,
+                    None => Some(Writing::new(self.layout.write, self.icon)),
+                };
+                let button = self.layout.buttons.iter().find(|b| b.0 == BarButton::Write).map(|b| b.1);
+                out.push(self.paint(screen::union(button, self.layout.write), Wave::Clean));
+                out
+            }
             BarButton::Switch => {
                 let Some(to) = self.other else { return Vec::new() };
                 let mut out = self.release_all();
@@ -669,32 +808,63 @@ impl Session {
             c.fill(rule, 0);
         }
         if c.holds(l.status) {
-            c.label(labels, l.status, &self.shown_status, false);
+            c.label(labels, l.status, &self.shown_status, false, l.status_scale);
         }
         let zoom = format!("{}×", self.zoom);
         for &(b, br) in &l.buttons {
             if !c.holds(br) {
                 continue;
             }
-            let name = match b {
-                BarButton::Close => {
-                    c.icon(br, Icon::Close);
-                    continue;
-                }
-                BarButton::Board if self.board == Board::Pad => "Keys",
-                BarButton::Board => "Pad",
-                BarButton::Clean => "Clean",
-                BarButton::Switch => self.other.map_or("", Source::short),
-                BarButton::Turn => "Turn",
-                BarButton::Zoom => zoom.as_str(),
+            // Round icons, centred in the button's place; text in an outline.
+            let icon = match b {
+                BarButton::Close => Some(Icon::Close),
+                BarButton::Turn => Some(Icon::Turn),
+                BarButton::Write => Some(if self.writing.is_some() { Icon::PenOn } else { Icon::Pen }),
+                // The Mac it switches to (MAC-12).
+                BarButton::Switch => self.other.map(Source::icon),
+                _ => None,
+            };
+            if let Some(icon) = icon {
+                let d = br.w.min(br.h);
+                c.icon(Rect { x: br.x + (br.w - d) / 2, y: br.y + (br.h - d) / 2, w: d, h: d }, icon);
+                continue;
+            }
+            let (name, scale) = match b {
+                BarButton::Board if self.board == Board::Pad => ("Keys", 1.0),
+                BarButton::Board => ("Pad", 1.0),
+                BarButton::Clean => ("Clean", 1.0),
+                // MAC-18: the bigger the zoom, the bigger its label.
+                BarButton::Zoom => (zoom.as_str(), 0.3 + 0.3 * self.zoom as f32),
+                _ => ("", 1.0),
             };
             c.outline(br, 3);
-            c.label(labels, br, name, true);
+            c.label(labels, br, name, true, scale);
         }
+        let covered = |kr: Rect| self.writing.as_ref().is_some_and(|w| intersect(w.area, kr).is_some());
         for &(k, kr) in &l.keys {
-            if c.holds(kr) {
+            if c.holds(kr) && !covered(kr) {
                 c.outline(kr, 3);
-                c.label(labels, kr, k.label, true);
+                c.label(labels, kr, k.label, true, 1.0);
+            }
+        }
+        // MAC-19: the writing area: where to write, the writing, its buttons and keys, a note.
+        if let Some(w) = &self.writing {
+            c.outline(w.ink, 2);
+            w.draw(&mut c.px, c.r);
+            for &(b, br) in &w.buttons {
+                if c.holds(br) {
+                    c.outline(br, 3);
+                    c.label(labels, br, b.label(), true, 1.0);
+                }
+            }
+            for &(k, kr) in &w.keys {
+                if c.holds(kr) {
+                    c.outline(kr, 3);
+                    c.label(labels, kr, k.label, true, 1.0);
+                }
+            }
+            if c.holds(w.note_rect) {
+                c.label(labels, w.note_rect, &w.note, false, 0.8);
             }
         }
         c.px
@@ -708,7 +878,7 @@ fn bar_buttons(other: Option<Source>) -> Vec<BarButton> {
     if other.is_some() {
         b.push(Switch);
     }
-    b.extend([Zoom, Turn]);
+    b.extend([Zoom, Turn, Write]);
     b
 }
 
@@ -729,9 +899,9 @@ impl Canvas {
     }
 
     /// Text in `o`, which must be inside this canvas.
-    fn label(&mut self, labels: &dyn Labels, o: Rect, text: &str, centred: bool) {
+    fn label(&mut self, labels: &dyn Labels, o: Rect, text: &str, centred: bool, scale: f32) {
         let o = self.local(o);
-        labels.label(&mut self.px, self.r.w as usize, self.r.h as usize, o, text, centred);
+        labels.label(&mut self.px, self.r.w as usize, self.r.h as usize, o, text, centred, scale);
     }
 
     /// A round button in `o`, which must be inside this canvas.
