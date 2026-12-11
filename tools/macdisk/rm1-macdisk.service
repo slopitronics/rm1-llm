@@ -1,0 +1,15 @@
+# User service: the Mac Plus's library disks for rm1-llm (C12, specs/mac.md MAC-16). Install:
+#   cp tools/macdisk/rm1-macdisk.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#   systemctl --user enable --now rm1-macdisk
+# Serves the disk images in /mnt/model-cache/remarkable/mac/disks, read-only, on :8094 (LAN).
+[Unit]
+Description=rm1-llm Mac library disks (C12)
+After=network-online.target remote-fs.target
+
+[Service]
+ExecStart=/usr/bin/python3 /home/syd/rm1-llm/tools/macdisk/macdisk.py --port 8094 --dir /mnt/model-cache/remarkable/mac/disks --require-mount /mnt/model-cache
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -25,3 +25,5 @@ config.toml
 *.swp
 *~
 .DS_Store
+**/*.ROM
+**/*.dsk

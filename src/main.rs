@@ -6,6 +6,7 @@
 //!   rm1-llm ask IN.png                    send a PNG, stream the answer to stdout
 //!   rm1-llm show TEXT|- [--seconds N]     draw the panel with TEXT, restore after N s
 //!   rm1-llm devices [--check-grab]        list input devices (and test grabbing)
+//!   rm1-llm mac [--local] [SECONDS] [OUT.png]   watch the Mac's frames (C12), save the screen
 //!
 //! Global: --config PATH (default /home/root/rm1-llm/config.toml)
 
@@ -24,7 +25,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -36,7 +37,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 fn usage() -> ! {
     eprintln!(
         "usage: rm1-llm [--config PATH] [run | capture OUT.png | capture --from-raw DUMP --width W \
-         --height H --stride S OUT.png | ask IN.png | show TEXT|- [--seconds N] | devices [--check-grab] | wiki search|open|read TEXT | web TEXT [OUT.png] | page | svg IN.svg OUT.png [W H]]"
+         --height H --stride S OUT.png | ask IN.png | show TEXT|- [--seconds N] | devices [--check-grab] | wiki search|open|read TEXT | web TEXT [OUT.png] | page | svg IN.svg OUT.png [W H] | mac [--local] [SECONDS] [OUT.png]]"
     );
     std::process::exit(2);
 }
@@ -71,6 +72,7 @@ fn main() {
         "web" => cmd_web(cfg, rest),
         "page" => cmd_page(cfg),
         "svg" => cmd_svg(cfg, rest),
+        "mac" => cmd_mac(cfg, rest),
         "-h" | "--help" | "help" => usage(),
         _ => usage(),
     };
@@ -226,6 +228,69 @@ fn cmd_svg(cfg: Config, args: &[String]) -> Res {
     let png = rm1_llm::capture::encode_png4(&grey.iter().map(|v| v >> 4).collect::<Vec<_>>(), w, h)?;
     std::fs::write(out, png).map_err(|e| format!("{out}: {e}"))?;
     eprintln!("rendered {w}x{h} in {t1:?}");
+    Ok(())
+}
+
+/// C12: `rm1-llm mac [--local] [SECONDS] [OUT.png]`: take frames from the Mac service (or with
+/// --local, the Mac Plus emulator, MAC-12) as the tablet does, for SECONDS (default 10); print
+/// each one's size and time, and the rate (MAC-10).
+fn cmd_mac(cfg: Config, args: &[String]) -> Res {
+    use rm1_llm::mac::{Event, proto::Client, screen::MacScreen};
+    let local = args.first().is_some_and(|a| a == "--local");
+    let args = &args[usize::from(local)..];
+    let secs: f32 = args.first().and_then(|s| s.parse().ok()).unwrap_or(10.0);
+    let (t0, cancel) = (Instant::now(), Cancel::new());
+    // A frame, or None when nothing came for a while (the Mac is still).
+    let mut next: Box<dyn FnMut(u64) -> Result<Option<rm1_llm::mac::Frame>, String>> = if local {
+        let (tx, rx) = mpsc::channel();
+        let (input, irx) = mpsc::channel();
+        let (m, c) = (cfg.mac.clone(), cancel.clone());
+        std::thread::spawn(move || mac_local(0, &m, &tx, &c, irx));
+        Box::new(move |_| {
+            let _keep_it_running = &input;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(Msg::Mac(_, Event::Frame(f))) => return Ok(Some(f)),
+                    Ok(Msg::Mac(_, Event::Failed(e))) => return Err(e),
+                    Ok(_) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err("the Mac Plus stopped".into()),
+                }
+            }
+        })
+    } else {
+        let client = Client::new(&cfg.mac).map_err(|e| format!("[mac] url: {e}"))?;
+        let c = cancel.clone();
+        Box::new(move |seq| client.frame(seq, &c).map(Some))
+    };
+    let (mut seq, mut n, mut bytes, mut screen) = (0, 0u32, 0usize, None::<MacScreen>);
+    while t0.elapsed().as_secs_f32() < secs {
+        let t = Instant::now();
+        let Some(f) = next(seq)? else { continue };
+        seq = f.seq;
+        if f.size != (0, 0) && screen.as_ref().map(MacScreen::size) != Some(f.size) {
+            screen = Some(MacScreen::new(f.size));
+        }
+        match (&f.patch, screen.as_mut()) {
+            (Some(p), Some(s)) => {
+                n += 1;
+                bytes += p.bits.len();
+                s.apply(p);
+                println!("{:>7.3}s  seq {seq}  {}×{} at ({}, {})  {} bytes  {:?}", t0.elapsed().as_secs_f32(), p.rect.w, p.rect.h, p.rect.x, p.rect.y, p.bits.len(), t.elapsed());
+            }
+            _ => println!("{:>7.3}s  seq {seq}  {:?} {:?}", t0.elapsed().as_secs_f32(), f.state, f.msg),
+        }
+    }
+    cancel.cancel();
+    drop(next);
+    let secs = t0.elapsed().as_secs_f32();
+    eprintln!("{n} frames in {secs:.1} s ({:.1}/s), {bytes} bytes", n as f32 / secs);
+    if let (Some(out), Some(s)) = (args.get(1), &screen) {
+        let (w, h) = s.size();
+        let g4: Vec<u8> = s.grey(rm1_llm::panel::Rect { x: 0, y: 0, w, h }, 1).iter().map(|v| v / 17).collect();
+        std::fs::write(out, capture::encode_png4(&g4, w, h)?).map_err(|e| format!("{out}: {e}"))?;
+        eprintln!("wrote {out}");
+    }
     Ok(())
 }
 
@@ -403,6 +468,7 @@ enum Msg {
     Llm(u64, LlmEvent),
     Wiki(u64, rm1_llm::reader::Outcome),
     Web(u64, rm1_llm::web::Outcome),
+    Mac(u64, rm1_llm::mac::Event),
 }
 
 /// Wi-Fi on demand (specs/wifi.md), shared by the job threads and the main loop.
@@ -501,6 +567,148 @@ struct RealPlatform {
     keys: EvDev,
     pen: Option<EvDev>,
     cancels: HashMap<u64, Cancel>,
+    mac: Option<MacLink>,
+}
+
+/// C12: while the Mac is up, its frame thread (stopped with `cancel`) and its input thread
+/// (which ends when `input` is dropped, after sending what's queued).
+struct MacLink {
+    cancel: Cancel,
+    input: Sender<Vec<rm1_llm::mac::Input>>,
+}
+
+/// C12 (MAC-3): frames, one long poll after another, until cancelled. Holds Wi-Fi on (NET-1)
+/// for as long as the Mac is up; after a failure, says so and tries again every 2 s.
+fn mac_frames(id: u64, cfg: &config::Mac, net: &Net, tx: &Sender<Msg>, cancel: &Cancel) {
+    use rm1_llm::mac::{Event, proto::Client};
+    let send = |ev: Event| tx.send(Msg::Mac(id, ev)).is_ok();
+    let (_job, up) = net.up(&cfg.url, &|s| {
+        send(Event::Status(s.into()));
+    });
+    if let Err(e) = up {
+        send(Event::Failed(e));
+        return;
+    }
+    let client = match Client::new(cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            send(Event::Failed(e));
+            return;
+        }
+    };
+    let mut seq = 0;
+    while !cancel.is_cancelled() {
+        match client.frame(seq, cancel) {
+            Ok(f) => {
+                seq = f.seq;
+                if !send(Event::Frame(f)) {
+                    return;
+                }
+            }
+            Err(_) if cancel.is_cancelled() => return,
+            Err(e) => {
+                eprintln!("rm1-llm: {e}");
+                if !send(Event::Failed(e)) {
+                    return;
+                }
+                seq = 0; // the next answer is a whole screen
+                for _ in 0..20 {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+}
+
+/// C12 (MAC-5, MAC-6): input, sent in order; whatever queued up while a request was out goes
+/// in the next one, pointer moves merged.
+fn mac_input(cfg: &config::Mac, rx: Receiver<Vec<rm1_llm::mac::Input>>) {
+    use rm1_llm::mac::proto::{Client, coalesce};
+    let Ok(client) = Client::new(cfg) else { return };
+    let cancel = Cancel::new();
+    while let Ok(first) = rx.recv() {
+        let batch = coalesce(first.into_iter().chain(rx.try_iter().flatten()));
+        if let Err(e) = client.send(&batch, &cancel) {
+            eprintln!("rm1-llm: {e}");
+        }
+    }
+}
+
+/// C12 (MAC-12): the Mac Plus on the tablet: `rm1-minivmac` as a child process, frames on its
+/// stdout, input on its stdin. When `rx` ends (Stop drops its sender) its stdin closes and it
+/// turns off; if it hasn't 3 s after the cancel, it is killed.
+fn mac_local(id: u64, cfg: &config::Mac, tx: &Sender<Msg>, cancel: &Cancel, rx: Receiver<Vec<rm1_llm::mac::Input>>) {
+    use rm1_llm::mac::{Event, State, proto};
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let send = |ev: Event| tx.send(Msg::Mac(id, ev)).is_ok();
+    let spawned = Command::new(&cfg.emulator)
+        .args(["--dir", &cfg.dir, "--speed", &cfg.speed.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            send(Event::Failed(format!("Mac Plus: {}: {e}", cfg.emulator)));
+            return;
+        }
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return };
+    std::thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            let batch = proto::coalesce(first.into_iter().chain(rx.try_iter().flatten()));
+            if writeln!(stdin, "{}", proto::encode(&batch)).and_then(|()| stdin.flush()).is_err() {
+                return;
+            }
+        }
+    });
+    let c = cancel.clone();
+    std::thread::spawn(move || {
+        let mut left = None;
+        loop {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            if c.is_cancelled() {
+                let n = left.get_or_insert(30);
+                if *n == 0 {
+                    eprintln!("rm1-llm: rm1-minivmac didn't stop: killing it");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                *n -= 1;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let mut r = std::io::BufReader::new(stdout);
+    let mut last = State::Starting;
+    loop {
+        let why = match proto::read_frame(&mut r) {
+            Ok(Some(f)) => {
+                last = f.state;
+                if send(Event::Frame(f)) {
+                    continue;
+                }
+                return;
+            }
+            // An error frame said why already.
+            Ok(None) if last == State::Error => return,
+            Ok(None) => "The Mac Plus stopped".to_string(),
+            Err(e) => e,
+        };
+        if !cancel.is_cancelled() {
+            eprintln!("rm1-llm: {why}");
+            send(Event::Failed(why));
+        }
+        return;
+    }
 }
 
 impl Platform for RealPlatform {
@@ -527,6 +735,40 @@ impl Platform for RealPlatform {
         match r {
             Ok(()) => eprintln!("rm1-llm: keep-awake nudge for xochitl"),
             Err(e) => eprintln!("keep awake: {e}"),
+        }
+    }
+
+    fn mac(&mut self, cmd: rm1_llm::mac::Cmd) {
+        use rm1_llm::mac::Cmd;
+        match cmd {
+            Cmd::Start(id, source) => {
+                self.mac(Cmd::Stop);
+                let cancel = Cancel::new();
+                let (input, rx) = mpsc::channel();
+                let (cfg, tx, c) = (self.cfg.mac.clone(), self.tx.clone(), cancel.clone());
+                match source {
+                    rm1_llm::mac::Source::Network => {
+                        let net = self.net.clone();
+                        std::thread::spawn(move || mac_frames(id, &cfg, &net, &tx, &c));
+                        let cfg = self.cfg.mac.clone();
+                        std::thread::spawn(move || mac_input(&cfg, rx));
+                    }
+                    rm1_llm::mac::Source::Local => {
+                        std::thread::spawn(move || mac_local(id, &cfg, &tx, &c, rx));
+                    }
+                }
+                self.mac = Some(MacLink { cancel, input });
+            }
+            Cmd::Input(ev) => {
+                if let Some(l) = &self.mac {
+                    let _ = l.input.send(ev);
+                }
+            }
+            Cmd::Stop => {
+                if let Some(l) = self.mac.take() {
+                    l.cancel.cancel();
+                }
+            }
         }
     }
 
@@ -847,13 +1089,14 @@ fn run(cfg: Config) -> Res {
         wiki: !cfg.wikipedia.url.is_empty(),
         web: !cfg.web.url.is_empty(),
         claude_model: if cfg.claude.url.is_empty() { String::new() } else { cfg.claude.model.clone() },
+        mac: cfg.mac.setup(),
     };
     let net = Net::new(cfg.wifi.clone());
-    let platform = RealPlatform { cfg, net: net.clone(), tx, touch: touch_dev, keys: keys_dev, pen: pen_dev, cancels: HashMap::new() };
+    let platform = RealPlatform { cfg, net: net.clone(), tx, touch: touch_dev, keys: keys_dev, pen: pen_dev, cancels: HashMap::new(), mac: None };
     let mut app = App::new(fb, platform, panel, settings);
     let mut was_active = false;
     while !SHUTDOWN.load(Ordering::SeqCst) {
-        let msg = rx.recv_timeout(Duration::from_millis(100));
+        let msg = rx.recv_timeout(app.tick_every());
         let now = Instant::now();
         match msg {
             Ok(Msg::Touch(c)) => app.on_touch(now, c),
@@ -862,6 +1105,7 @@ fn run(cfg: Config) -> Res {
             Ok(Msg::Llm(id, ev)) => app.on_llm(now, id, ev),
             Ok(Msg::Wiki(id, o)) => app.on_wiki(now, id, o),
             Ok(Msg::Web(id, o)) => app.on_web(now, id, o),
+            Ok(Msg::Mac(id, ev)) => app.on_mac(now, id, ev),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

@@ -58,6 +58,9 @@ pub trait Platform {
     fn save_web_history(&mut self, h: &crate::web::History);
     /// IN-11: tell xochitl the reader is active (its sleep timer sees no input while ours is grabbed).
     fn keep_awake(&mut self);
+    /// C12: start or stop the Mac service's frames, or send it input; frames come back through
+    /// `App::on_mac`.
+    fn mac(&mut self, cmd: crate::mac::Cmd);
     /// Wall clock, Unix seconds (saved with each answer).
     fn now_unix(&self) -> u64;
     /// MemAvailable in kB, if known.
@@ -83,6 +86,8 @@ pub struct Settings {
     pub web: bool,
     /// C11: the Claude shim's model name; empty: no Claude button.
     pub claude_model: String,
+    /// C12: the Mac's timings and where it can run; None: no Mac button.
+    pub mac: Option<crate::mac::Setup>,
 }
 
 /// IN-11: how often xochitl is told the reader is active, and for how long after the last input
@@ -385,6 +390,9 @@ struct Active {
     wiki: Option<WikiState>,
     /// C5: the web is shown over the answer.
     web: Option<WebState>,
+    /// C12: the Mac has the whole screen; the id its frames come with.
+    mac: Option<crate::mac::Session>,
+    mac_id: u64,
     /// C7: the panel covers the whole screen; it was maximised for this answer's drawing once
     /// (so restoring sticks); the last drawing rendered (its SVG and image).
     max: bool,
@@ -439,6 +447,8 @@ pub struct App<S: Screen, P: Platform> {
     active: Option<Active>,
     contacts: Vec<Contact>,
     next_id: u64,
+    /// MAC-12: where the Mac ran last (it opens there again).
+    mac_source: Option<crate::mac::Source>,
     /// IN-5c: the pen near the screen while the panel is down (and its last event), or when
     /// it left.
     idle_pen_near: Option<Instant>,
@@ -519,7 +529,7 @@ impl<S: Screen, P: Platform> App<S, P> {
     pub fn new(screen: S, platform: P, panel: Panel, settings: Settings) -> Self {
         let (w, h) = screen.size();
         let corners = HotCorners::new(CornerConfig::new(w, h, settings.corner_px, settings.hold_s));
-        App { screen, platform, panel, settings, corners, snapshot: None, active: None, contacts: Vec::new(), next_id: 1, idle_pen_near: None, idle_pen_left: None }
+        App { screen, platform, panel, settings, corners, snapshot: None, active: None, contacts: Vec::new(), next_id: 1, mac_source: None, idle_pen_near: None, idle_pen_left: None }
     }
 
     pub fn is_active(&self) -> bool {
@@ -559,6 +569,16 @@ impl<S: Screen, P: Platform> App<S, P> {
                 self.screen.refresh(r, false);
             }
             a.gestures.update(now, &self.contacts);
+            return;
+        }
+        if a.mac.is_some() {
+            // C12 (MAC-7); CV-8: while the pen is near, new contacts are the hand holding it.
+            let palm = a.pen_near || a.pen_left.is_some_and(|t| now.duration_since(t) < PALM_AFTER);
+            if !self.contacts.is_empty() {
+                a.last_input = now;
+            }
+            let contacts = self.contacts.clone();
+            self.mac_do(now, |s| s.on_touch(now, contacts, palm));
             return;
         }
         // CV-8: a hand resting on the screen while writing is not a gesture.
@@ -622,6 +642,7 @@ impl<S: Screen, P: Platform> App<S, P> {
             max: (!a.writing).then_some(a.max),
             wiki: self.settings.wiki && Self::can_ask(a) && !a.writing,
             web_button: self.settings.web && Self::can_ask(a) && !a.writing,
+            mac_button: self.settings.mac.is_some() && Self::can_ask(a) && !a.writing,
             claude: (!self.settings.claude_model.is_empty() && (Self::can_ask(a) || a.writing)).then_some(a.claude_on),
             ..View::default()
         }
@@ -788,6 +809,11 @@ impl<S: Screen, P: Platform> App<S, P> {
                     let shortcuts = crate::web::shortcuts(&history, n);
                     let a = self.active.as_mut().unwrap();
                     a.web = Some(WebState { stage: WebStage::Writing, id: u64::MAX, words: String::new(), page: None, was_max, history, shortcuts, opening: None });
+                }
+            }
+            Icon::Mac => {
+                if Self::can_ask(a) {
+                    self.mac_open(now, None);
                 }
             }
             Icon::Back if a.web.is_some() => self.web_back(now),
@@ -1074,6 +1100,10 @@ impl<S: Screen, P: Platform> App<S, P> {
             a.pen_near = false;
             a.pen_left = Some(now);
         }
+        if a.mac.is_some() {
+            self.mac_do(now, |s| s.on_pen(now, f)); // C12 (MAC-5): the pen is the mouse
+            return;
+        }
         let p = (f.x, f.y);
         let down = f.in_range && f.down;
         match (a.stroke.is_some(), down) {
@@ -1209,7 +1239,7 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// CV-9: refresh live ink, batched.
     fn flush_ink(&mut self, now: Instant, force: bool) {
-        let Some(a) = self.active.as_mut() else { return };
+        let Some(a) = self.active.as_mut().filter(|a| a.mac.is_none()) else { return };
         let Some(r) = a.ink_refresh else { return };
         if !force && a.last_ink_flush.is_some_and(|t| now.duration_since(t) < INK_INTERVAL) {
             return;
@@ -1432,6 +1462,90 @@ impl<S: Screen, P: Platform> App<S, P> {
         View { status, lines, writing: a.writing, web: page.map(|p| p.img.clone()), ..self.flags(a) }
     }
 
+    // --- C12: the Mac (src/mac/ does the work; this carries out its `Out`s) -------------------
+
+    fn mac_open(&mut self, now: Instant, source: Option<crate::mac::Source>) {
+        let Some(setup) = &self.settings.mac else { return };
+        let Some(source) = source.or(self.mac_source).or(setup.sources.first().copied()) else { return };
+        self.mac_source = Some(source);
+        let other = setup.other(source);
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut s = crate::mac::Session::new(now, self.screen.size(), self.panel.icon_size(), setup.tuning, source, other);
+        let outs = s.open();
+        let Some(a) = self.active.as_mut() else { return };
+        a.auto = false;
+        a.mac = Some(s);
+        a.mac_id = id;
+        eprintln!("rm1-llm: Mac opened: {}", source.name());
+        self.platform.mac(crate::mac::Cmd::Start(id, source));
+        self.run_mac(now, outs);
+    }
+
+    /// Hand something to the Mac session, if it's up, and carry out what it says.
+    fn mac_do(&mut self, now: Instant, f: impl FnOnce(&mut crate::mac::Session) -> Vec<crate::mac::Out>) -> bool {
+        let Some(s) = self.active.as_mut().and_then(|a| a.mac.as_mut()) else { return false };
+        let outs = f(s);
+        self.run_mac(now, outs);
+        true
+    }
+
+    /// C12: frames (and network trouble) from the Mac service.
+    pub fn on_mac(&mut self, now: Instant, id: u64, ev: crate::mac::Event) {
+        if self.active.as_ref().is_some_and(|a| a.mac_id == id) {
+            self.mac_do(now, |s| s.on_event(now, ev));
+        }
+    }
+
+    fn run_mac(&mut self, now: Instant, outs: Vec<crate::mac::Out>) {
+        use crate::mac::{Cmd, Out, Wave};
+        for o in outs {
+            match o {
+                Out::Send(ev) => self.platform.mac(Cmd::Input(ev)),
+                Out::Paint { rect, wave } => {
+                    let Some(s) = self.active.as_ref().and_then(|a| a.mac.as_ref()) else { return };
+                    let grey = s.render(rect, &self.panel);
+                    self.screen.write_rect(rect, &gray_to_rgb565(&grey));
+                    match wave {
+                        Wave::Fast => self.screen.refresh_fast(rect),
+                        Wave::Clean => self.screen.refresh(rect, false),
+                        Wave::Full => self.screen.refresh(rect, true),
+                    }
+                }
+                Out::Log(l) => eprintln!("rm1-llm: {l}"),
+                Out::Exit => return self.mac_exit(now),
+                Out::Switch(to) => {
+                    self.platform.mac(Cmd::Stop);
+                    return self.mac_open(now, Some(to));
+                }
+            }
+        }
+    }
+
+    /// MAC-1: back to the panel and page as they were, redrawn cleanly.
+    fn mac_exit(&mut self, now: Instant) {
+        self.platform.mac(crate::mac::Cmd::Stop);
+        let Some(a) = self.active.as_mut() else { return };
+        a.mac = None;
+        a.shown = None;
+        a.dirty = true;
+        a.last_draw = None;
+        a.panel_ghosts = true;
+        a.view_dirty = true;
+        a.last_view_draw = None;
+        a.ghosts = true;
+        eprintln!("rm1-llm: Mac closed");
+        self.redraw_view(now);
+        self.redraw_if_due(now);
+    }
+
+    /// How often the main loop should tick: often while the Mac is up (its frames are painted
+    /// on ticks once `fast_every` allows; its pointer moves are sent on them).
+    pub fn tick_every(&self) -> Duration {
+        let mac = self.active.as_ref().is_some_and(|a| a.mac.is_some());
+        Duration::from_millis(if mac { 20 } else { 100 })
+    }
+
     /// CV-7, CV-10a, CV-11: send the handwritten question (and the view, if marked).
     /// C6 (WIKI-10): the handwriting goes to the model to be read as search words.
     fn wiki_send(&mut self) {
@@ -1651,7 +1765,7 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// CV-3/4: draw the page view if it changed; fast (A2) while a finger moves, throttled.
     fn redraw_view(&mut self, now: Instant) {
-        let Some(a) = self.active.as_ref() else { return };
+        let Some(a) = self.active.as_ref().filter(|a| a.mac.is_none()) else { return };
         // Not under a highlight being drawn: it isn't in `marks` yet and would be wiped.
         let marking = a.stroke.as_ref().is_some_and(|s| s.target == Target::Mark) && a.view_img.is_some();
         // C7: maximised, the panel covers the view; it's drawn when the panel goes back.
@@ -1709,6 +1823,11 @@ impl<S: Screen, P: Platform> App<S, P> {
     }
 
     pub fn on_key(&mut self, now: Instant, code: u16, down: bool) {
+        if let Some(a) = self.active.as_mut().filter(|a| a.mac.is_some()) {
+            a.last_input = now;
+            self.mac_do(now, |s| s.on_key(now, code, down)); // C12 (MAC-6)
+            return;
+        }
         if let Some(w) = self.active.as_ref().and_then(|a| a.web.as_ref()) {
             // C5 (WEB-4): → and ← move a screen down or up the page.
             if down && (code == KEY_RIGHT || code == KEY_LEFT) {
@@ -1908,6 +2027,9 @@ impl<S: Screen, P: Platform> App<S, P> {
             a.nudged = now;
             self.platform.keep_awake();
         }
+        if self.mac_do(now, |s| s.on_tick(now)) {
+            return;
+        }
         let a = self.active.as_mut().unwrap();
         if a.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
             a.notice = None;
@@ -1930,9 +2052,18 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     /// Restore the screen and release everything (on dismiss and on shutdown).
     pub fn dismiss(&mut self) {
-        let Some(a) = self.active.take() else { return };
+        let Some(mut a) = self.active.take() else { return };
         if !a.done {
             self.platform.cancel_request(a.id);
+        }
+        if let Some(mut s) = a.mac.take() {
+            // C12: let go of whatever the Mac has down; it keeps running on the homelab.
+            for o in s.release_all() {
+                if let crate::mac::Out::Send(ev) = o {
+                    self.platform.mac(crate::mac::Cmd::Input(ev));
+                }
+            }
+            self.platform.mac(crate::mac::Cmd::Stop);
         }
         self.panel.set_full(false);
         let (w, h) = self.screen.size();
@@ -2051,6 +2182,8 @@ impl<S: Screen, P: Platform> App<S, P> {
             wiki_writing: false,
             wiki: None,
             web: None,
+            mac: None,
+            mac_id: 0,
             cur_names: vec![page_name],
             trash_armed: None,
             notice: None,
@@ -2236,7 +2369,7 @@ impl<S: Screen, P: Platform> App<S, P> {
     }
 
     fn redraw_if_due(&mut self, now: Instant) {
-        let Some(a) = self.active.as_ref() else { return };
+        let Some(a) = self.active.as_ref().filter(|a| a.mac.is_none()) else { return };
         if !a.dirty || a.hidden || a.stroke.as_ref().is_some_and(|s| s.target == Target::Ink) {
             return;
         }
@@ -2362,6 +2495,8 @@ pub(crate) mod fakes {
         pub mem_kb: Option<u64>,
         pub cancelled: Vec<u64>,
         pub grab_log: Vec<&'static str>,
+        /// C12: what was asked of the Mac service.
+        pub mac_cmds: Vec<crate::mac::Cmd>,
     }
 
     impl Platform for FakePlatform {
@@ -2427,6 +2562,9 @@ pub(crate) mod fakes {
         fn web(&mut self, id: u64, job: crate::web::Job) {
             self.web_jobs.push((id, job));
         }
+        fn mac(&mut self, cmd: crate::mac::Cmd) {
+            self.mac_cmds.push(cmd);
+        }
         fn web_history(&mut self) -> crate::web::History {
             self.web_hist.clone()
         }
@@ -2463,6 +2601,7 @@ mod tests {
             wiki: true,
             web: true,
             claude_model: "claude".into(),
+            mac: Some(crate::mac::Setup { tuning: crate::mac::Tuning::default(), sources: vec![crate::mac::Source::Network, crate::mac::Source::Local] }),
         };
         let platform = FakePlatform { page: Some(page_key(26)), ..FakePlatform::default() };
         App::new(FakeScreen::new(W, H), platform, panel, settings)
@@ -2687,6 +2826,88 @@ mod tests {
 
     /// C5 (WEB-1..8): the web, by handwriting: open straight to the whole screen, write an
     /// address, page down, tap a box, type into it, go back out.
+    #[test]
+    fn mac1_the_mac_takes_the_screen_and_gives_it_back() {
+        use crate::mac::{Cmd, Event, Frame, Input, State, proto::Patch};
+        let mut a = app();
+        let t = trigger(&mut a, Instant::now());
+        assert!(!a.view().unwrap().mac_button, "not before the answer");
+        answer(&mut a, t, "An answer.");
+        assert!(a.view().unwrap().mac_button);
+        let b = button(&a, Icon::Mac);
+        let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
+        let Some(Cmd::Start(id, _)) = a.platform.mac_cmds.first().cloned() else { panic!("{:?}", a.platform.mac_cmds) };
+        assert_eq!(a.screen.refreshes.last(), Some(&(Rect { x: 0, y: 0, w: W, h: H }, true)), "MAC-1: the whole screen, cleanly");
+        assert_eq!(a.tick_every(), Duration::from_millis(20));
+        let t = pen_away(&mut a, t);
+        // MAC-4: a frame is painted fast; one for another visit is dropped.
+        let frame = |seq| Event::Frame(Frame { seq, state: State::Running, msg: String::new(), size: (512, 342), patch: Some(Patch { rect: Rect { x: 0, y: 0, w: 8, h: 1 }, bits: vec![seq as u8] }) });
+        a.on_mac(t, id, frame(1));
+        let fast = a.screen.fast.len();
+        a.on_mac(t + Duration::from_millis(200), id + 1, frame(2));
+        a.on_tick(t + Duration::from_millis(400));
+        assert_eq!(a.screen.fast.len(), fast);
+        // MAC-7, MAC-6: fingers and buttons go to the Mac; home doesn't close it.
+        let layout = a.active.as_ref().unwrap().mac.as_ref().unwrap().layout().clone();
+        let right = layout.keys.iter().find(|k| k.0.label == "→").unwrap().1;
+        let at = ((right.x + 10) as f32, (right.y + 10) as f32);
+        let t = t + Duration::from_secs(1);
+        a.on_touch(t, vec![Contact { id: 1, x: at.0, y: at.1, major: 8 }]);
+        a.on_touch(t, vec![]);
+        a.on_key(t, KEY_HOME, true);
+        a.on_key(t, KEY_HOME, false);
+        let sent: Vec<Input> = a.platform.mac_cmds.iter().flat_map(|c| if let Cmd::Input(v) = c { v.clone() } else { vec![] }).collect();
+        assert_eq!(sent, vec![Input::Key("ArrowRight", true), Input::Key("ArrowRight", false), Input::Key("ArrowDown", true), Input::Key("ArrowDown", false)]);
+        assert!(a.is_active());
+        // ✕: back to the answer, redrawn.
+        let close = layout.buttons.iter().find(|b| b.0 == crate::mac::BarButton::Close).unwrap().1;
+        let at = ((close.x + 10) as f32, (close.y + 10) as f32);
+        a.on_touch(t, vec![Contact { id: 2, x: at.0, y: at.1, major: 8 }]);
+        a.on_touch(t, vec![]);
+        assert_eq!(a.platform.mac_cmds.last(), Some(&Cmd::Stop));
+        assert!(a.active.as_ref().unwrap().mac.is_none());
+        assert_eq!(a.tick_every(), Duration::from_millis(100));
+        a.on_tick(t + Duration::from_secs(1));
+        assert_eq!(a.view().unwrap().lines, vec!["An answer.".to_string()]);
+        // Dismissed while the Mac is up (the idle timeout): it stops too.
+        let b = button(&a, Icon::Mac);
+        let t = pen_tap(&mut a, t + Duration::from_secs(2), b);
+        let t = pen_away(&mut a, t);
+        a.on_key(t, KEY_LEFT, true);
+        a.dismiss();
+        let n = a.platform.mac_cmds.len();
+        assert_eq!(a.platform.mac_cmds[n - 2..], [Cmd::Input(vec![Input::Key("ArrowLeft", false)]), Cmd::Stop]);
+        assert!(!a.is_active());
+    }
+
+    #[test]
+    fn mac12_switch_between_the_network_mac_and_the_tablets() {
+        use crate::mac::{BarButton, Cmd, Source};
+        let mut a = app();
+        let t = trigger(&mut a, Instant::now());
+        answer(&mut a, t, "An answer.");
+        let b = button(&a, Icon::Mac);
+        let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
+        let t = pen_away(&mut a, t);
+        assert!(matches!(a.platform.mac_cmds[..], [Cmd::Start(_, Source::Network)]), "the first source");
+        let press = |a: &mut App<FakeScreen, FakePlatform>, which: BarButton| {
+            let l = a.active.as_ref().unwrap().mac.as_ref().unwrap().layout().clone();
+            let r = l.buttons.iter().find(|b| b.0 == which).unwrap().1;
+            a.on_touch(t, vec![Contact { id: 1, x: (r.x + 10) as f32, y: (r.y + 10) as f32, major: 8 }]);
+            a.on_touch(t, vec![]);
+        };
+        press(&mut a, BarButton::Switch);
+        let Some(Cmd::Start(id2, Source::Local)) = a.platform.mac_cmds.last().cloned() else { panic!("{:?}", a.platform.mac_cmds) };
+        assert_eq!(a.platform.mac_cmds[1], Cmd::Stop, "the first Mac stops before the second starts");
+        assert_eq!(a.screen.refreshes.last(), Some(&(Rect { x: 0, y: 0, w: W, h: H }, true)));
+        assert!(a.active.as_ref().is_some_and(|x| x.mac_id == id2));
+        // Closed and opened again: the Mac it was last.
+        press(&mut a, BarButton::Close);
+        let b = button(&a, Icon::Mac);
+        pen_tap(&mut a, t + Duration::from_secs(2), b);
+        assert!(matches!(a.platform.mac_cmds.last(), Some(Cmd::Start(_, Source::Local))));
+    }
+
     #[test]
     fn web1_browse_by_handwriting() {
         use crate::web::{Job, Outcome, Page};

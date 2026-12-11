@@ -69,6 +69,8 @@ pub struct View {
     pub web_button: bool,
     /// C11 (CL-1): the Claude switch: None = not shown, Some(on).
     pub claude: Option<bool>,
+    /// C12: show the Mac button.
+    pub mac_button: bool,
     /// C5 (WEB-4): a web page screen, filling `web_area`.
     pub web: Option<std::sync::Arc<Drawing>>,
 }
@@ -204,6 +206,21 @@ impl Panel {
             x -= gap;
         }
         out
+    }
+
+    /// C12: `text` in black, centred in `r` or from its left edge (cut short with "…" to fit),
+    /// into a grey image `w × h`.
+    pub fn draw_label(&self, img: &mut [u8], w: usize, h: usize, r: Rect, text: &str, centred: bool) {
+        let mut t = text.to_string();
+        while self.measure(&t) > r.w as f32 && t.chars().count() > 1 {
+            t.pop();
+            t.pop();
+            t.push('…');
+        }
+        let x = if centred { r.x as f32 + (r.w as f32 - self.measure(&t)) / 2.0 } else { r.x as f32 };
+        let s = self.scaled();
+        let baseline = r.y as f32 + (r.h as f32 + s.ascent() + s.descent()) / 2.0;
+        self.draw_line(img, w, h, x, baseline, &t, 0);
     }
 
     pub fn measure(&self, text: &str) -> f32 {
@@ -368,7 +385,7 @@ impl Panel {
         let items = if v.reading {
             vec![(Icon::Back, true)]
         } else {
-            vec![(Icon::Hide, true), (max.unwrap_or(Icon::Max), max.is_some()), (Icon::Pen, pen), (if v.claude == Some(true) { Icon::ClaudeOn } else { Icon::Claude }, v.claude.is_some()), (Icon::Wiki, v.wiki), (Icon::Web, v.web_button), (Icon::Ask, ask), (Icon::Trash, trash)]
+            vec![(Icon::Hide, true), (max.unwrap_or(Icon::Max), max.is_some()), (Icon::Pen, pen), (if v.claude == Some(true) { Icon::ClaudeOn } else { Icon::Claude }, v.claude.is_some()), (Icon::Wiki, v.wiki), (Icon::Web, v.web_button), (Icon::Mac, v.mac_button), (Icon::Ask, ask), (Icon::Trash, trash)]
         };
         for (icon, on) in items {
             if on {
@@ -448,6 +465,8 @@ pub enum Icon {
     ClaudeOn,
     /// An arrow pointing left: back (C6).
     Back,
+    /// A smiling computer: the classic Mac (C12).
+    Mac,
     /// Text buttons of the writing sub-panel.
     Clear,
     Cancel,
@@ -464,6 +483,43 @@ impl Icon {
             _ => None,
         }
     }
+}
+
+/// C12: the Mac button's picture, a smiling compact computer in thin pixel art (the strokes of
+/// the other icons fill its face in at this size). Drawn for this app, in the style of the
+/// 1980s icons rather than a copy of one.
+const MAC_PIXELS: [&str; 19] = [
+    ".##############.",
+    "#..............#",
+    "#.############.#",
+    "#.#..........#.#",
+    "#.#..........#.#",
+    "#.#..#....#..#.#",
+    "#.#..#....#..#.#",
+    "#.#..........#.#",
+    "#.#.#......#.#.#",
+    "#.#..######..#.#",
+    "#.#..........#.#",
+    "#.############.#",
+    "#..............#",
+    "#..............#",
+    "#.##.....#####.#",
+    "#..............#",
+    "################",
+    "#..............#",
+    "################",
+];
+
+/// Is the point (dx, dy) from the centre of a circle whose inside is `inner` in radius on a
+/// black dot of `MAC_PIXELS`? Dots are a whole number of screen pixels, so they stay crisp.
+fn mac_pixel(dx: f32, dy: f32, inner: f32) -> bool {
+    let (gw, gh) = (MAC_PIXELS[0].len() as f32, MAC_PIXELS.len() as f32);
+    let s = (inner * 2.0 * 0.78 / gh).floor().max(1.0);
+    let (px, py) = ((dx + gw * s / 2.0) / s, (dy + gh * s / 2.0) / s);
+    if px < 0.0 || py < 0.0 || px >= gw || py >= gh {
+        return false;
+    }
+    MAC_PIXELS[py as usize].as_bytes()[px as usize] == b'#'
 }
 
 /// Draw a round button with `icon` into a grey image `w` pixels wide. `filled` paints the disc
@@ -518,6 +574,8 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
             ((0.0, -0.4), (0.55, 0.8)),
             ((0.55, 0.8), (1.0, -0.7)),
         ],
+        // C12: a pixel grid instead (MAC_PIXELS).
+        Icon::Mac => &[],
         // A four-point sparkle (C11).
         Icon::Claude | Icon::ClaudeOn => &[
             ((0.0, -1.25), (0.28, -0.28)),
@@ -598,7 +656,7 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
             let ring = dist >= rad - stroke;
             let glyph = segs.iter().any(|&((x0, y0), (x1, y1))| {
                 seg_dist(dx, dy, x0 * a, y0 * a, x1 * a, y1 * a) <= stroke / 2.0
-            });
+            }) || (icon == Icon::Mac && mac_pixel(dx, dy, rad - stroke));
             if icon == Icon::ClaudeOn {
                 // CL-1: switched on: a white sparkle in a black disc.
                 img[i] = if glyph && !ring { 255 } else { 0 };
@@ -636,6 +694,35 @@ pub(crate) fn test_font() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac1_the_mac_icon_has_an_open_face() {
+        // At the tablet's button size: the screen's inside is mostly white, with eyes and a smile.
+        let d = 88;
+        let mut img = vec![255u8; d * d];
+        draw_icon(&mut img, d, Rect { x: 0, y: 0, w: d as u32, h: d as u32 }, Icon::Mac, true);
+        let c = d as f32 / 2.0;
+        let face: Vec<u8> = (0..d * d).filter(|i| ((i % d) as f32 - c).abs() < 12.0 && ((i / d) as f32 - (c - 12.0)).abs() < 8.0).map(|i| img[i]).collect();
+        let black = face.iter().filter(|&&v| v == 0).count() as f32 / face.len() as f32;
+        assert!((0.05..0.35).contains(&black), "face {:.0}% black", black * 100.0);
+    }
+
+    /// Writes every icon to `$RM1_ICONS` (a PNG) to look at: `RM1_ICONS=/tmp/icons.png cargo
+    /// test icon_sheet -- --ignored`.
+    #[test]
+    #[ignore]
+    fn icon_sheet() {
+        let Ok(out) = std::env::var("RM1_ICONS") else { return };
+        let icons = [Icon::Close, Icon::Pen, Icon::Wiki, Icon::Web, Icon::Mac, Icon::Claude, Icon::ClaudeOn, Icon::Trash];
+        let d = 88usize;
+        let (w, h) = (d * icons.len() + 8 * (icons.len() + 1), d + 16);
+        let mut img = vec![255u8; w * h];
+        for (k, icon) in icons.iter().enumerate() {
+            draw_icon(&mut img, w, Rect { x: (8 + k * (d + 8)) as u32, y: 8, w: d as u32, h: d as u32 }, *icon, true);
+        }
+        let g4: Vec<u8> = img.iter().map(|v| v / 17).collect();
+        std::fs::write(out, crate::capture::encode_png4(&g4, w as u32, h as u32).unwrap()).unwrap();
+    }
 
     fn panel() -> Panel {
         Panel::new(test_font(), 32.0, 40, 1404, 1872).unwrap()

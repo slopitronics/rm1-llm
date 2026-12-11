@@ -76,3 +76,12 @@ wait_s = 30           # how long a request waits for the server once Wi-Fi is on
 # url = "http://192.168.1.25:8092/v1"   # empty or missing: no Claude switch
 # model = "claude"
 # timeout_s = 330     # the shim gives up at 300 s
+
+[mac]                 # C12: a classic Mac (specs/mac.md)
+# url = "http://192.168.1.25:8093"   # Infinite Mac, the service in tools/mac/; empty: none
+# emulator = "/home/root/rm1-llm/rm1-minivmac"   # the Mac Plus on the tablet (tools/minivmac/); missing: none
+# dir = "/home/root/rm1-llm/mac"   # its vMac.ROM (your own Mac Plus ROM) and disk1.dsk, disk2.dsk, …
+# speed = 0            # 0 = a real Mac Plus, 1 = 2×, … 6 = as fast as it goes
+# fast_every_ms = 120  # least time between fast (A2) updates of the Mac screen
+# clean_after_ms = 3000  # a clean refresh once the Mac has been still this long
+# move_every_ms = 40   # at most one pointer move this often while the pen hovers

@@ -20,4 +20,5 @@ pub mod drawing;
 pub mod reader;
 pub mod web;
 pub mod wifi;
+pub mod mac;
 pub mod device;

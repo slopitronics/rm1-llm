@@ -18,6 +18,7 @@ Plan and specifications for rm1-llm. `CLAUDE.md` holds the core decisions; these
 | [web.md](web.md) | C5: web pages rendered in a gVisor sandbox on the homelab, read as pictures (`WEB-*`) |
 | [wifi.md](wifi.md) | Wi-Fi switched on for a request and off when quiet (`NET-*`) |
 | [claude.md](claude.md) | C11: Ask Claude: a second model through a shim on the homelab (`CL-*`) |
+| [mac.md](mac.md) | C12: a classic Mac (Infinite Mac in a sandboxed browser on the homelab, or a Mac Plus emulated on the tablet) on the e-ink, pen as mouse, touch keys (`MAC-*`) |
 
 ## Conventions
 

@@ -103,6 +103,7 @@ pub struct Config {
     pub web: Web,
     pub wifi: Wifi,
     pub claude: Claude,
+    pub mac: Mac,
 }
 
 /// C5 (specs/web.md): the sandboxed page renderer on the homelab (tools/web/).
@@ -120,6 +121,75 @@ pub struct Web {
 impl Default for Web {
     fn default() -> Self {
         Web { url: String::new(), timeout_s: 30.0, history: "/home/root/rm1-llm/web-history.txt".into() }
+    }
+}
+
+/// C12 (specs/mac.md): a classic Mac, from the service on the homelab (tools/mac/), or the Mac
+/// Plus emulator on the tablet (tools/minivmac/, MAC-12).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Mac {
+    /// The network Mac, e.g. `http://192.168.1.25:8093`. Empty: none.
+    pub url: String,
+    /// MAC-12: the local emulator. Missing file or empty: none.
+    pub emulator: String,
+    /// MAC-14: its folder: `vMac.ROM` (a Mac Plus ROM) and disks `disk1.dsk`, `disk2.dsk`, …
+    pub dir: String,
+    /// MAC-12: its speed: 0 = a real Mac Plus, 1 = 2×, … 5 = 32×, 6 = as fast as it goes.
+    pub speed: u8,
+    /// MAC-4: at least this long between fast updates of the Mac screen.
+    pub fast_every_ms: u64,
+    /// MAC-4: a clean refresh once the Mac has been still this long.
+    pub clean_after_ms: u64,
+    /// MAC-5: at most one pointer move this often while the pen hovers.
+    pub move_every_ms: u64,
+}
+
+impl Default for Mac {
+    fn default() -> Self {
+        Mac {
+            url: String::new(),
+            emulator: "/home/root/rm1-llm/rm1-minivmac".into(),
+            dir: "/home/root/rm1-llm/mac".into(),
+            speed: 0,
+            fast_every_ms: 120,
+            clean_after_ms: 3000,
+            move_every_ms: 40,
+        }
+    }
+}
+
+impl Mac {
+    /// Where a Mac can run, as found now; None: no Mac button.
+    pub fn setup(&self) -> Option<crate::mac::Setup> {
+        let file = |p: &str| !p.is_empty() && std::path::Path::new(p).is_file();
+        self.setup_with(file(&self.emulator), file(&format!("{}/vMac.ROM", self.dir)))
+    }
+
+    /// MAC-12: the local Mac if its emulator is there; first if its ROM is there too (without
+    /// one, it opens on a screen that says where the ROM goes). Then the network Mac.
+    pub fn setup_with(&self, emulator: bool, rom: bool) -> Option<crate::mac::Setup> {
+        use crate::mac::Source;
+        let mut sources = Vec::new();
+        if emulator && rom {
+            sources.push(Source::Local);
+        }
+        if !self.url.is_empty() {
+            sources.push(Source::Network);
+        }
+        if emulator && !rom {
+            sources.push(Source::Local);
+        }
+        (!sources.is_empty()).then(|| crate::mac::Setup { tuning: self.tuning(), sources })
+    }
+
+    pub fn tuning(&self) -> crate::mac::Tuning {
+        use std::time::Duration;
+        crate::mac::Tuning {
+            fast_every: Duration::from_millis(self.fast_every_ms),
+            clean_after: Duration::from_millis(self.clean_after_ms),
+            move_every: Duration::from_millis(self.move_every_ms),
+        }
     }
 }
 
@@ -375,6 +445,7 @@ impl Default for Config {
             web: Web::default(),
             wifi: Wifi::default(),
             claude: Claude::default(),
+            mac: Mac::default(),
             drawing: DrawingCfg::default(),
         }
     }
@@ -501,5 +572,17 @@ mod tests {
         let text = include_str!("../config.example.toml");
         let c = Config::parse(text).unwrap();
         assert!(!c.endpoint.is_empty());
+    }
+
+    #[test]
+    fn mac12_where_the_mac_runs() {
+        use crate::mac::Source::{Local, Network};
+        let net = Mac { url: "http://h:8093".into(), ..Mac::default() };
+        let sources = |m: &Mac, e, r| m.setup_with(e, r).map(|s| s.sources);
+        assert_eq!(sources(&net, true, true), Some(vec![Local, Network]));
+        assert_eq!(sources(&net, true, false), Some(vec![Network, Local]), "no ROM yet: the network Mac first");
+        assert_eq!(sources(&net, false, true), Some(vec![Network]));
+        assert_eq!(sources(&Mac::default(), true, false), Some(vec![Local]));
+        assert_eq!(sources(&Mac::default(), false, false), None, "no Mac button");
     }
 }

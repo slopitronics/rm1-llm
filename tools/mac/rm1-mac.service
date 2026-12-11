@@ -1,0 +1,23 @@
+# System service: the rm1-llm classic Mac container (plan C12). Installed by
+# tools/mac/install-host.sh. Serves http://<this machine>:8093/ on the LAN.
+[Unit]
+Description=rm1-mac: Infinite Mac in a sandboxed browser for rm1-llm (C12)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+ExecStartPre=/usr/local/lib/rm1-mac/firewall.sh
+ExecStartPre=-/usr/bin/docker rm -f rm1-mac
+ExecStart=/usr/bin/docker run --rm --name rm1-mac --runtime=runsc \
+    --network rm1mac -p 8093:8093 \
+    -v /usr/local/lib/rm1-mac/resolv.conf:/etc/resolv.conf:ro -v @HERE@:/app:ro \
+    -v rm1-mac-profile:/profile \
+    --read-only --tmpfs /tmp:size=512m --tmpfs /home/pwuser:size=256m --shm-size 512m \
+    --memory 2g --cpus 2 --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges \
+    rm1-mac
+ExecStop=/usr/bin/docker stop rm1-mac
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
