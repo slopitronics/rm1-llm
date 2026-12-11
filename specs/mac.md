@@ -19,6 +19,9 @@ Decided by the user, 2026-12-10:
   Infinite Mac over the network is on its own so great"; modular, reusable, reliable, the
   emulator isolated behind the same frames ("optimise later"). The user brings their own Mac
   Plus ROM.
+- Then: a big software library stays on the NAS and is read over HTTP ("fits with kiwix, the
+  LLM, the internet proxy"), rather than copied to the tablet (which can't mount NFS, SMB or
+  FUSE: its kernel has none).
 
 ## Parts
 
@@ -28,6 +31,7 @@ Decided by the user, 2026-12-10:
 | `tools/mac/Dockerfile`, `rm1-mac.service`, `firewall.sh`, `install-host.sh` | Its own image, gVisor container, Docker network (`rm1mac`, 172.30.93.0/24) and firewall chain, and a volume for the browser profile (`rm1-mac-profile`). `sudo tools/mac/install-host.sh` (needs Docker and gVisor from `tools/web/install-host.sh`). |
 | `tools/mac/fake_mac.py` | The same protocol with a bouncing square, standard library only: for trying the tablet side without the emulator. |
 | `tools/minivmac/` | MAC-12..15: the Mac Plus on the tablet. `OSGLURM1.c`, our windowless platform glue for Mini vMac 36.04 (GPL-2, so a separate program, never linked into the app); `build.sh host\|tablet` fetches the pinned source (sha256 checked), configures a Mac Plus without sound and builds `target/minivmac/{host,tablet}/rm1-minivmac` (the tablet's with zig, armv7, glibc 2.39); `test_rom.py`, a 128 KB "ROM" of our own (a few 68000 instructions) for tests without Apple's; `test_minivmac.py`. |
+| `tools/macdisk/` | MAC-16: `macdisk.py`, the library disks, read-only over HTTP (stdlib; user unit `rm1-macdisk.service`, port 8094, folder `/mnt/model-cache/remarkable/mac/disks`); `test_macdisk.py`. |
 | `src/mac/` | The tablet side: `proto.rs` (wire format, client), `screen.rs` (the 1-bit copy, scaling), `layout.rs` (where things go, the two key boards), `mod.rs` (`Session`, the whole mode as a pure state machine). |
 | `src/app.rs`, `src/panel.rs`, `src/main.rs` | The Mac button, handing input and frames to `Session` and carrying out what it returns; the frame and input threads. |
 
@@ -57,14 +61,15 @@ takes `EVENTS` lines.
   in thin pixel art, whole screen pixels a dot, so its face stays open at button size (user,
   2026-12-10: the stroked version was too black); drawn for this app, not Apple's Happy Mac
   bitmap). Pressing it gives the whole screen to the
-  Mac, painted with a full refresh: the Mac framed in the top half, a bar (status, Plus/Net,
-  Clean, Keys/Pad, ✕) and the keys below. ✕ lets go of every key and the button, and brings back the
+  Mac, painted with a full refresh: the Mac framed in the top half, a bar (status, Turn, the
+  zoom (`2×`), Plus/Net, Clean, Keys/Pad, ✕) and the keys below (MAC-17 for landscape). ✕ lets go of every key and the button, and brings back the
   answer and page view as they were, redrawn cleanly. Dismissing (idle timeout, shutdown) while
   the Mac is up lets go of everything too. The service keeps the Mac running between visits
   (a game stays where it was) and closes it after 30 min without requests.
-- **MAC-2 [U]** The Mac is drawn scaled by the largest whole number that fits the top half, so
-  its dither patterns stay crisp: a 512 × 342 Mac Plus is 1024 × 684, centred. Before the first
-  frame the layout assumes 512 × 342; a frame of another size lays everything out again.
+- **MAC-2 [U]** The Mac is drawn scaled by a whole number, so its dither patterns stay crisp:
+  2× by default (a 512 × 342 Mac Plus is 1024 × 684, centred in the top half). Before the first
+  frame the layout assumes 512 × 342; a frame of another size lays everything out again. MAC-18
+  for 3× and 4×.
 - **MAC-3 [U]/[H]** Frames come one long poll after another (`/frame` held 8 s at most). The tablet
   keeps its own 1-bit copy of the Mac screen and applies each rectangle as it arrives, so none is
   lost however slowly the e-ink keeps up. A failed request shows in the bar and is retried every
@@ -117,14 +122,33 @@ takes `EVENTS` lines.
   double-clicks need short clicks). `tools/mac/keytime.py`, tested by
   `python3 -m unittest tools/mac/test_keytime.py`.
 
+- **MAC-17 [U]** Turn on the bar turns the Mac's screen a quarter left: the tablet is held
+  sideways, its buttons on the right (they stay ← → home, as pressed). In landscape the Mac
+  fills the left of the screen at the top (1536 × 1026 at 3×), the status and the full keyboard
+  under it (keys smaller than MAC-7's, ~130 × 46 px, like a Kindle DX's), and a column on the right
+  with the bar buttons (✕ top right; no Keys/Pad), the pad's eight keys and the arrows. Every key
+  is held as in MAC-7. Turn again goes back to portrait. Turning lets go of every key and the
+  button and repaints the whole screen with a full refresh. Pen and touches map to the turned
+  view; the code for each way up is its own (`layout.rs` portrait, `landscape.rs`), drawn upright
+  and turned by `rotate.rs`.
+- **MAC-18 [U]** The zoom button cycles 2× → 3× → 4× → 2× (user, 2026-12-11: "why not 4x
+  … keep the top menu always visible on top left, and compromise/truncate on the bottom"). A Mac
+  that doesn't fit whole is shown through a window that starts at its top-left (the menu bar
+  shows); where it fits along an axis it is centred. The window follows the pen: when the
+  hovering or dragging pen comes within 10% of an edge with more Mac beyond, the window moves to
+  centre it there (clamped to the Mac), and that area is repainted fast. The way up and the zoom
+  are kept for the next time the Mac opens (and across Plus/Net); `[mac] landscape` and
+  `[mac] zoom` are the first visit's.
+
 ### The Mac Plus on the tablet
 
 - **MAC-12 [U]/[H]** Where the Mac runs: `Local` (Mini vMac as `[mac] emulator`, default
   `/home/root/rm1-llm/rm1-minivmac`, a child process of the app) and `Network` (`[mac] url`).
-  When both are there, the bar has a button naming the other (`Plus` / `Net`): it lets go of
-  every key and the button, stops this Mac and opens that one, painted afresh. The Mac button
-  opens the one used last; at first the local one if its ROM is there, else the network one
-  (config tests, [U]). The app starts the emulator with `--dir [mac] dir --speed [mac] speed`
+  Each has its own button after an answer (user, 2026-12-11): the Mac for the tablet's, the
+  same Mac smaller under a cloud for the network's (both pixel art, one dot size); the status
+  row's buttons close up when there are many, so they never reach [?]. When both are there, the
+  bar also has a button naming the other (`Plus` / `Net`): it lets go of every key and the
+  button, stops this Mac and opens that one, painted afresh ([U]). The app starts the emulator with `--dir [mac] dir --speed [mac] speed`
   (0 = a real Mac Plus, the default; 1 = 2×, …; 6 = all out) and gives it the same input as the
   service; closing the Mac closes the emulator's stdin and it turns off, writing its disks as
   it goes (killed if it hasn't stopped 3 s later). Its stderr goes to the app's log. It needs
@@ -138,6 +162,20 @@ takes `EVENTS` lines.
 - **MAC-14 [H]** Disks are the files `disk1.dsk`, `disk2.dsk`, … in `[mac] dir` (default
   `/home/root/rm1-llm/mac`, beside `vMac.ROM`), inserted at start in order up to the first one
   missing; read-only if the file is. A Mac asking for a new disk gets a file in that folder.
+- **MAC-16 [H]** Library disks: with `[mac] disks_url` (e.g. `http://192.168.1.25:8094`), the
+  app brings Wi-Fi up (NET-1, held while the Mac Plus runs) and starts the emulator with
+  `--disks-url`; it lists the server's `*.dsk` (whole 512-byte blocks, by name) and inserts them
+  after the local disks, locked, up to 16 drives in all. Reads go over one kept-alive HTTP
+  connection in 64 KB pieces through a 4 MB cache; a failed request is retried once on a new
+  connection (5 s timeouts), then is a disk error on the Mac. Without the server (or Wi-Fi) the
+  Mac starts with its local disks only (logged). The service (`tools/macdisk/macdisk.py`)
+  answers `GET /disks` (`SIZE NAME` lines), `GET /read?d=NAME&o=OFFSET&n=LEN` (exactly LEN ≤
+  1 MiB bytes, else 400/404/416) and `/health`; it serves only plain `*.dsk` files directly in
+  its folder (no paths, no symlinks out), never writes, and refuses to start unless the NAS is
+  mounted. Writable work (saves, game progress) goes on the local `disk1.dsk`. Tested by
+  `test_macdisk.py`: listing and ranges, nothing outside the folder, nothing but GET; the
+  emulator lists the library after its local disks and runs without the server; and, with the
+  user's ROM present, boots the Finder from a library disk with no local disk.
 - **MAC-15 [H]** Key presses are held at least 7 Mac ticks (~117 ms, `--min-hold-ticks`), with 2
   ticks between a release and the same key's next event: MAC-11's rule, kept by the emulator in
   its own time. On the tablet the emulator at 1× takes ~10% of the CPU, ~27 frames a second
@@ -154,11 +192,16 @@ takes `EVENTS` lines.
   2026-12-10): read directly, 13–20 ms a read under gVisor, 20–35 reads a second.
 - **Speed.** The service reads the screen every 25 ms while watched; under gVisor that may be
   slower. Fine-tune `--poll-ms`, `fast_every_ms` and the A2/DU choice on the tablet.
-- **Bigger Macs** (640 × 480 and up) fit only at 1×; rotating the screen, or a non-integer
-  scale, would be better.
+- **Bigger Macs** (640 × 480 and up) are cropped at 2× and need the window to follow the pen
+  (MAC-18); a 1× or non-integer scale may be better for them.
 - **Sound** is not passed on.
+- **TODO: speed while running** (user, 2026-12-11: "hold, add it to todo"). A bar button for
+  the Mac Plus cycling 1× → 2× → 4×: an `s:N` input token sets Mini vMac's `SpeedValue` at once,
+  no reboot; `[mac] speed` becomes the starting speed. Today the tablet runs at 2× (`speed = 1`,
+  System 7 felt slow), which also speeds games up.
 - **The Mac Plus** boots the user's ROM (Mac Plus v3, 4D1F8172) and a 400K system floppy to the
   Finder on the tablet in ~10 s, ~13% CPU at 1× while idle (2026-12-10). The first tablet build
   crashed in early boot: a 32-bit-only fault, clang dropping a pointer-overflow check in the
-  68000 core; fixed with `-fno-strict-overflow` (see `build.sh`). Still to check by hand: the
+  68000 core; fixed with `-fno-strict-overflow` (see `build.sh`). A library disk from the NAS
+  mounts beside it on the tablet (2026-12-10). Still to check by hand: the
   pointer follows the pen, keys type, a busy game's CPU.

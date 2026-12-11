@@ -447,8 +447,8 @@ pub struct App<S: Screen, P: Platform> {
     active: Option<Active>,
     contacts: Vec<Contact>,
     next_id: u64,
-    /// MAC-12: where the Mac ran last (it opens there again).
-    mac_source: Option<crate::mac::Source>,
+    /// MAC-17, MAC-18: the Mac's way up and zoom when it was last closed.
+    mac_view: Option<(crate::mac::Orientation, u32)>,
     /// IN-5c: the pen near the screen while the panel is down (and its last event), or when
     /// it left.
     idle_pen_near: Option<Instant>,
@@ -529,7 +529,7 @@ impl<S: Screen, P: Platform> App<S, P> {
     pub fn new(screen: S, platform: P, panel: Panel, settings: Settings) -> Self {
         let (w, h) = screen.size();
         let corners = HotCorners::new(CornerConfig::new(w, h, settings.corner_px, settings.hold_s));
-        App { screen, platform, panel, settings, corners, snapshot: None, active: None, contacts: Vec::new(), next_id: 1, mac_source: None, idle_pen_near: None, idle_pen_left: None }
+        App { screen, platform, panel, settings, corners, snapshot: None, active: None, contacts: Vec::new(), next_id: 1, mac_view: None, idle_pen_near: None, idle_pen_left: None }
     }
 
     pub fn is_active(&self) -> bool {
@@ -642,7 +642,8 @@ impl<S: Screen, P: Platform> App<S, P> {
             max: (!a.writing).then_some(a.max),
             wiki: self.settings.wiki && Self::can_ask(a) && !a.writing,
             web_button: self.settings.web && Self::can_ask(a) && !a.writing,
-            mac_button: self.settings.mac.is_some() && Self::can_ask(a) && !a.writing,
+            mac_button: self.mac_offers(crate::mac::Source::Local) && Self::can_ask(a) && !a.writing,
+            mac_net_button: self.mac_offers(crate::mac::Source::Network) && Self::can_ask(a) && !a.writing,
             claude: (!self.settings.claude_model.is_empty() && (Self::can_ask(a) || a.writing)).then_some(a.claude_on),
             ..View::default()
         }
@@ -811,9 +812,10 @@ impl<S: Screen, P: Platform> App<S, P> {
                     a.web = Some(WebState { stage: WebStage::Writing, id: u64::MAX, words: String::new(), page: None, was_max, history, shortcuts, opening: None });
                 }
             }
-            Icon::Mac => {
+            Icon::Mac | Icon::MacNet => {
                 if Self::can_ask(a) {
-                    self.mac_open(now, None);
+                    let source = if icon == Icon::Mac { crate::mac::Source::Local } else { crate::mac::Source::Network };
+                    self.mac_open(now, source);
                 }
             }
             Icon::Back if a.web.is_some() => self.web_back(now),
@@ -1464,14 +1466,24 @@ impl<S: Screen, P: Platform> App<S, P> {
 
     // --- C12: the Mac (src/mac/ does the work; this carries out its `Out`s) -------------------
 
-    fn mac_open(&mut self, now: Instant, source: Option<crate::mac::Source>) {
+    /// C12: can a Mac run there (MAC-12)?
+    fn mac_offers(&self, source: crate::mac::Source) -> bool {
+        self.settings.mac.as_ref().is_some_and(|m| m.sources.contains(&source))
+    }
+
+    /// C12: the Mac there takes the screen (its own button: the Mac for the tablet's, the Mac
+    /// under a cloud for the network's; or Switch on the bar).
+    fn mac_open(&mut self, now: Instant, source: crate::mac::Source) {
         let Some(setup) = &self.settings.mac else { return };
-        let Some(source) = source.or(self.mac_source).or(setup.sources.first().copied()) else { return };
-        self.mac_source = Some(source);
         let other = setup.other(source);
         let id = self.next_id;
         self.next_id += 1;
-        let mut s = crate::mac::Session::new(now, self.screen.size(), self.panel.icon_size(), setup.tuning, source, other);
+        // MAC-17, MAC-18: as it was left last time, else as configured.
+        let mut tuning = setup.tuning;
+        if let Some((orientation, zoom)) = self.mac_view {
+            (tuning.orientation, tuning.zoom) = (orientation, zoom);
+        }
+        let mut s = crate::mac::Session::new(now, self.screen.size(), self.panel.icon_size(), tuning, source, other);
         let outs = s.open();
         let Some(a) = self.active.as_mut() else { return };
         a.auto = false;
@@ -1515,15 +1527,24 @@ impl<S: Screen, P: Platform> App<S, P> {
                 Out::Log(l) => eprintln!("rm1-llm: {l}"),
                 Out::Exit => return self.mac_exit(now),
                 Out::Switch(to) => {
+                    self.keep_mac_view();
                     self.platform.mac(Cmd::Stop);
-                    return self.mac_open(now, Some(to));
+                    return self.mac_open(now, to);
                 }
             }
         }
     }
 
     /// MAC-1: back to the panel and page as they were, redrawn cleanly.
+    /// MAC-17, MAC-18: the Mac's way up and zoom, for its next opening.
+    fn keep_mac_view(&mut self) {
+        if let Some(s) = self.active.as_ref().and_then(|a| a.mac.as_ref()) {
+            self.mac_view = Some(s.view_prefs());
+        }
+    }
+
     fn mac_exit(&mut self, now: Instant) {
+        self.keep_mac_view();
         self.platform.mac(crate::mac::Cmd::Stop);
         let Some(a) = self.active.as_mut() else { return };
         a.mac = None;
@@ -2057,6 +2078,7 @@ impl<S: Screen, P: Platform> App<S, P> {
             self.platform.cancel_request(a.id);
         }
         if let Some(mut s) = a.mac.take() {
+            self.mac_view = Some(s.view_prefs());
             // C12: let go of whatever the Mac has down; it keeps running on the homelab.
             for o in s.release_all() {
                 if let crate::mac::Out::Send(ev) = o {
@@ -2881,31 +2903,64 @@ mod tests {
     }
 
     #[test]
-    fn mac12_switch_between_the_network_mac_and_the_tablets() {
+    fn mac12_two_buttons_and_a_switch_between_the_network_mac_and_the_tablets() {
         use crate::mac::{BarButton, Cmd, Source};
+        let mut a = app();
+        let t = trigger(&mut a, Instant::now());
+        answer(&mut a, t, "An answer.");
+        assert!(a.view().unwrap().mac_button && a.view().unwrap().mac_net_button);
+        let b = button(&a, Icon::MacNet);
+        let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
+        let t = pen_away(&mut a, t);
+        assert!(matches!(a.platform.mac_cmds[..], [Cmd::Start(_, Source::Network)]), "the Mac under a cloud");
+        let press = |a: &mut App<FakeScreen, FakePlatform>, t: Instant, which: BarButton| {
+            let l = a.active.as_ref().unwrap().mac.as_ref().unwrap().layout().clone();
+            let r = l.buttons.iter().find(|b| b.0 == which).unwrap().1;
+            a.on_touch(t, vec![Contact { id: 1, x: (r.x + 10) as f32, y: (r.y + 10) as f32, major: 8 }]);
+            a.on_touch(t, vec![]);
+        };
+        press(&mut a, t, BarButton::Switch);
+        let Some(Cmd::Start(id2, Source::Local)) = a.platform.mac_cmds.last().cloned() else { panic!("{:?}", a.platform.mac_cmds) };
+        assert_eq!(a.platform.mac_cmds[1], Cmd::Stop, "the first Mac stops before the second starts");
+        assert_eq!(a.screen.refreshes.last(), Some(&(Rect { x: 0, y: 0, w: W, h: H }, true)));
+        assert!(a.active.as_ref().is_some_and(|x| x.mac_id == id2));
+        // Closed; the plain Mac button opens the tablet's, the cloud one the network's.
+        press(&mut a, t, BarButton::Close);
+        let b = button(&a, Icon::Mac);
+        let t = pen_tap(&mut a, t + Duration::from_secs(2), b);
+        let t = pen_away(&mut a, t);
+        assert!(matches!(a.platform.mac_cmds.last(), Some(Cmd::Start(_, Source::Local))));
+        press(&mut a, t, BarButton::Close);
+        let b = button(&a, Icon::MacNet);
+        pen_tap(&mut a, t + Duration::from_secs(2), b);
+        assert!(matches!(a.platform.mac_cmds.last(), Some(Cmd::Start(_, Source::Network))));
+    }
+
+    #[test]
+    fn mac17_the_way_up_and_zoom_are_kept_for_next_time() {
+        use crate::mac::{BarButton, Orientation};
         let mut a = app();
         let t = trigger(&mut a, Instant::now());
         answer(&mut a, t, "An answer.");
         let b = button(&a, Icon::Mac);
         let t = pen_tap(&mut a, t + Duration::from_secs(1), b);
         let t = pen_away(&mut a, t);
-        assert!(matches!(a.platform.mac_cmds[..], [Cmd::Start(_, Source::Network)]), "the first source");
-        let press = |a: &mut App<FakeScreen, FakePlatform>, which: BarButton| {
-            let l = a.active.as_ref().unwrap().mac.as_ref().unwrap().layout().clone();
-            let r = l.buttons.iter().find(|b| b.0 == which).unwrap().1;
-            a.on_touch(t, vec![Contact { id: 1, x: (r.x + 10) as f32, y: (r.y + 10) as f32, major: 8 }]);
+        let tap = |a: &mut App<FakeScreen, FakePlatform>, t: Instant, which: BarButton| {
+            let s = a.active.as_ref().unwrap().mac.as_ref().unwrap();
+            let r = s.layout().buttons.iter().find(|b| b.0 == which).unwrap().1;
+            let r = s.rotation().to_screen(Rect { x: r.x + 10, y: r.y + 10, w: 1, h: 1 });
+            a.on_touch(t, vec![Contact { id: 1, x: r.x as f32, y: r.y as f32, major: 8 }]);
             a.on_touch(t, vec![]);
         };
-        press(&mut a, BarButton::Switch);
-        let Some(Cmd::Start(id2, Source::Local)) = a.platform.mac_cmds.last().cloned() else { panic!("{:?}", a.platform.mac_cmds) };
-        assert_eq!(a.platform.mac_cmds[1], Cmd::Stop, "the first Mac stops before the second starts");
+        tap(&mut a, t, BarButton::Zoom);
+        tap(&mut a, t, BarButton::Turn);
         assert_eq!(a.screen.refreshes.last(), Some(&(Rect { x: 0, y: 0, w: W, h: H }, true)));
-        assert!(a.active.as_ref().is_some_and(|x| x.mac_id == id2));
-        // Closed and opened again: the Mac it was last.
-        press(&mut a, BarButton::Close);
+        tap(&mut a, t, BarButton::Close);
+        assert!(a.active.as_ref().unwrap().mac.is_none());
         let b = button(&a, Icon::Mac);
         pen_tap(&mut a, t + Duration::from_secs(2), b);
-        assert!(matches!(a.platform.mac_cmds.last(), Some(Cmd::Start(_, Source::Local))));
+        let s = a.active.as_ref().unwrap().mac.as_ref().unwrap();
+        assert_eq!(s.view_prefs(), (Orientation::Landscape, 3));
     }
 
     #[test]

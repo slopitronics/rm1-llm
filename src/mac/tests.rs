@@ -65,7 +65,7 @@ fn mac1_opens_on_the_whole_screen_starting() {
     assert_eq!(s.status(), "Starting the Mac…");
     // The service's loading message, then Wi-Fi trouble, show in the bar.
     let out = s.on_event(at(t0, 10), Event::Frame(Frame { seq: 1, state: State::Starting, msg: "Loading data files… (3/4)".into(), size: (0, 0), patch: None }));
-    assert_eq!(paints(&out), vec![(s.layout().bar, Wave::Clean)]);
+    assert_eq!(paints(&out), vec![(s.layout().status, Wave::Clean)]);
     assert_eq!(s.status(), "Loading data files… (3/4)");
     s.on_event(at(t0, 20), Event::Failed("Mac: Can't reach model server (refused)".into()));
     assert!(s.status().contains("refused"));
@@ -86,7 +86,7 @@ fn mac4_frames_paint_fast_at_most_every_interval_then_clean() {
     assert_eq!(paints(&s.on_tick(at(t0, 120))), vec![(Rect { x: 190 + 200, y: 126 + 200, w: 4, h: 4 }, Wave::Fast)]);
     // Still for 3 s: one clean refresh of the Mac, then nothing.
     assert!(paints(&s.on_tick(at(t0, 3000))).is_empty());
-    assert_eq!(paints(&s.on_tick(at(t0, 3120))), vec![(s.layout().mac, Wave::Clean)]);
+    assert_eq!(paints(&s.on_tick(at(t0, 3120))), vec![(s.layout().view.area, Wave::Clean)]);
     assert!(paints(&s.on_tick(at(t0, 9000))).is_empty());
     // A patch that changes nothing paints nothing.
     assert!(paints(&s.on_event(at(t0, 9100), frame(4, Rect { x: 96, y: 96, w: 16, h: 16 }, &[(100, 100), (101, 101)]))).is_empty());
@@ -157,7 +157,7 @@ fn mac7_keyboard_modifiers_latch_for_the_next_key() {
     let board = button(&s, BarButton::Board);
     s.on_touch(at(t0, 0), vec![finger(1, board)], false);
     let out = s.on_touch(at(t0, 10), vec![], false);
-    assert_eq!(paints(&out), vec![(Rect { x: 0, y: 936, w: 1404, h: 936 }, Wave::Clean)]);
+    assert_eq!(paints(&out), vec![(Rect { x: 0, y: 952, w: 1404, h: 920 }, Wave::Clean)], "the keys and the button");
     let (cmd, q) = (centre_of(&s, "Cmd"), centre_of(&s, "q"));
     assert!(sends(&s.on_touch(at(t0, 20), vec![finger(2, cmd)], false)).is_empty());
     s.on_touch(at(t0, 30), vec![], false);
@@ -261,4 +261,105 @@ fn mac12_switch_lets_go_and_asks_for_the_other_mac() {
     // With one place to run, no Switch button.
     let s = Session::new(t0, SCREEN, ICON, Tuning::default(), Source::Local, None);
     assert!(s.layout().buttons.iter().all(|b| b.0 != BarButton::Switch));
+}
+
+/// A view point of `s` as the screen sees it (what touch and pen report).
+fn on_screen_at(s: &Session, (x, y): (f32, f32)) -> (f32, f32) {
+    let r = s.rotation().to_screen(Rect { x: x as u32, y: y as u32, w: 1, h: 1 });
+    (r.x as f32 + 0.5, r.y as f32 + 0.5)
+}
+
+fn tap_button(s: &mut Session, t: Instant, b: BarButton) -> Vec<Out> {
+    let at = on_screen_at(s, button(s, b));
+    s.on_touch(t, vec![finger(9, at)], false);
+    s.on_touch(t, vec![], false)
+}
+
+#[test]
+fn mac17_turn_lays_out_landscape_and_maps_touch_and_pen() {
+    let t0 = Instant::now();
+    let mut s = session(t0);
+    s.on_event(at(t0, 0), frame(1, Rect { x: 0, y: 0, w: 512, h: 342 }, &[(0, 0)]));
+    s.on_key(at(t0, 5), crate::app::KEY_LEFT, true);
+    let out = tap_button(&mut s, at(t0, 10), BarButton::Turn);
+    assert_eq!(sends(&out), vec![Input::Key("ArrowLeft", false)], "let go first");
+    assert_eq!(paints(&out).last(), Some(&(Rect { x: 0, y: 0, w: 1404, h: 1872 }, Wave::Full)));
+    assert_eq!(s.view_prefs(), (Orientation::Landscape, 2));
+    assert_eq!(s.layout().screen, (1872, 1404));
+    // A finger on the landscape ↑ (where the screen reports it) presses ↑.
+    let up = on_screen_at(&s, centre_of(&s, "↑"));
+    assert_eq!(sends(&s.on_touch(at(t0, 20), vec![finger(1, up)], false)), vec![Input::Key("ArrowUp", true)]);
+    s.on_touch(at(t0, 30), vec![], false);
+    // The pen hovering at the shown Mac's top-left corner points at Mac (0, 0).
+    let m = s.layout().view.shown();
+    let (x, y) = on_screen_at(&s, (m.x as f32, m.y as f32));
+    assert_eq!(sends(&s.on_pen(at(t0, 2000), pen(x, y, false))), vec![Input::Move { x: 0, y: 0 }]);
+    // Rendered for the screen, the Mac's black pixel (0, 0) is where the screen shows it.
+    let r = s.rotation().to_screen(Rect { x: m.x, y: m.y, w: 2, h: 2 });
+    assert!(s.render(r, &NoLabels).iter().all(|&v| v == 0), "a 2 × 2 black square at {r:?}");
+    // And back.
+    tap_button(&mut s, at(t0, 3000), BarButton::Turn);
+    assert_eq!(s.layout().screen, (1404, 1872));
+}
+
+#[test]
+fn mac18_zoom_crops_and_the_window_follows_the_pen() {
+    let t0 = Instant::now();
+    let mut s = session(t0);
+    s.on_event(at(t0, 0), frame(1, Rect { x: 0, y: 0, w: 512, h: 342 }, &[(500, 10)]));
+    let out = tap_button(&mut s, at(t0, 10), BarButton::Zoom);
+    assert_eq!(s.view_prefs().1, 3);
+    assert_eq!(paints(&out)[0], (s.layout().view.area, Wave::Clean));
+    tap_button(&mut s, at(t0, 20), BarButton::Zoom);
+    assert_eq!(s.view_prefs().1, 4);
+    assert_eq!(s.layout().view.window(), Rect { x: 0, y: 0, w: 343, h: 226 }, "from the top left");
+    // The pen near the right edge: the window moves right, all of it painted fast.
+    let m = s.layout().view.shown();
+    let out = s.on_pen(at(t0, 2000), pen((m.x + m.w - 4) as f32, (m.y + 40) as f32, false));
+    assert!(paints(&out).contains(&(s.layout().view.area, Wave::Fast)));
+    assert_eq!(s.layout().view.window().x, 512 - 343);
+    // Mac pixel (500, 10), off the window at first, is on the screen now.
+    let r = s.layout().view.on_screen(Rect { x: 500, y: 10, w: 1, h: 1 }).unwrap();
+    assert!(s.render(r, &NoLabels).iter().all(|&v| v == 0));
+    tap_button(&mut s, at(t0, 3000), BarButton::Zoom);
+    assert_eq!(s.view_prefs().1, 2, "round to 2× again");
+    assert!(s.layout().view.whole());
+}
+
+/// Writes the whole screen in each arrangement to `$RM1_MAC_SHEET/*.png`, with the Mac showing
+/// the 1-bit PNG `$RM1_MAC_PNG` (512 × 342), to look at:
+/// `RM1_MAC_SHEET=/tmp RM1_MAC_PNG=boot.png cargo test mac_screens -- --ignored`.
+#[test]
+#[ignore]
+fn mac_screens() {
+    let (Ok(dir), Ok(png)) = (std::env::var("RM1_MAC_SHEET"), std::env::var("RM1_MAC_PNG")) else { return };
+    let (w, h, buf) = crate::capture::decode_png_g4(&std::fs::read(png).unwrap()).unwrap();
+    let black: Vec<(u32, u32)> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| buf[(y * w + x) as usize] < 8).collect();
+    let panel = crate::panel::Panel::new(crate::panel::test_font(), 32.0, 40, 1404, 1872).unwrap();
+    let t0 = Instant::now();
+    for (name, turn, zooms) in [("portrait-2x", false, 0), ("portrait-4x", false, 2), ("landscape-3x", true, 1), ("landscape-4x", true, 2)] {
+        let mut s = session(t0);
+        s.on_event(at(t0, 0), frame(1, Rect { x: 0, y: 0, w, h }, &black));
+        if turn {
+            tap_button(&mut s, at(t0, 10), BarButton::Turn);
+        }
+        for i in 0..zooms {
+            tap_button(&mut s, at(t0, 20 + i), BarButton::Zoom);
+        }
+        let px = s.render(Rect { x: 0, y: 0, w: 1404, h: 1872 }, &panel);
+        let (img, iw, ih) = if turn {
+            // Upright, as the reader sees it.
+            let mut up = vec![0u8; px.len()];
+            for y in 0..1872usize {
+                for x in 0..1404usize {
+                    up[(1403 - x) * 1872 + y] = px[y * 1404 + x];
+                }
+            }
+            (up, 1872, 1404)
+        } else {
+            (px, 1404, 1872)
+        };
+        let g4: Vec<u8> = img.iter().map(|v| v / 17).collect();
+        std::fs::write(format!("{dir}/{name}.png"), crate::capture::encode_png4(&g4, iw, ih).unwrap()).unwrap();
+    }
 }

@@ -27,9 +27,11 @@
 		ArrowLeft, KeyQ, Shift, Meta). End of input (the app went away) turns the Mac off.
 	stderr: diagnostics.
 
-	Usage: rm1-minivmac [--dir DIR] [--speed N] [--min-hold-ticks N]
+	Usage: rm1-minivmac [--dir DIR] [--speed N] [--min-hold-ticks N] [--disks-url URL]
 		DIR holds vMac.ROM (a Mac Plus ROM) and the disks disk1.dsk, disk2.dsk, ... (the first
 		one missing ends the list). N for --speed: 0 = 1x (default), 1 = 2x, ..., 6 = all out.
+		URL (http://HOST:PORT) is tools/macdisk/macdisk.py: its disks are inserted after the
+		local ones, locked, and read over HTTP as the Mac asks (MAC-16).
 
 	MAC-11: a key press reaches the Mac held for at least --min-hold-ticks ticks (default 7,
 	~116 ms): games read the keyboard once a tick of theirs and missed quick taps. The next
@@ -37,8 +39,13 @@
 */
 
 #include "CNFGRAPI.h"
+#include <ctype.h>
 #include <errno.h>
 #include <poll.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include "SYSDEPNS.h"
 #include "ENDIANAC.h"
 
@@ -390,6 +397,9 @@ LOCALPROC ReadInput(void)
 
 LOCALVAR FILE *Drives[NumDrives];
 LOCALVAR char *DriveNames[NumDrives];
+/* MAC-16: a library disk (no file): its name on the server and its size. */
+LOCALVAR char *RemoteNames[NumDrives];
+LOCALVAR ui5r RemoteSizes[NumDrives];
 
 LOCALPROC InitDrives(void)
 {
@@ -398,6 +408,305 @@ LOCALPROC InitDrives(void)
 	for (i = 0; i < NumDrives; ++i) {
 		Drives[i] = NotAfileRef;
 		DriveNames[i] = NULL;
+		RemoteNames[i] = NULL;
+	}
+}
+
+/* --- library disks over HTTP (MAC-16) --- */
+
+LOCALVAR char *DiskHost = NULL;
+LOCALVAR char DiskPort[8] = "80";
+LOCALVAR int HttpFd = -1;
+#define HTTP_TIMEOUT_S 5
+
+LOCALFUNC blnr ParseDisksUrl(char *url)
+{
+	char *h;
+	char *colon;
+	char *slash;
+
+	if (0 != strncmp(url, "http://", 7)) {
+		return falseblnr;
+	}
+	h = strdup(url + 7);
+	slash = strchr(h, '/');
+	if (slash != NULL) {
+		*slash = 0;
+	}
+	colon = strchr(h, ':');
+	if (colon != NULL) {
+		*colon = 0;
+		(void) snprintf(DiskPort, sizeof(DiskPort), "%s", colon + 1);
+	}
+	DiskHost = h;
+	return *h != 0;
+}
+
+LOCALPROC HttpClose(void)
+{
+	if (HttpFd >= 0) {
+		close(HttpFd);
+		HttpFd = -1;
+	}
+}
+
+LOCALFUNC blnr HttpConnect(void)
+{
+	struct addrinfo hints;
+	struct addrinfo *res;
+	struct timeval tv;
+	int one = 1;
+	int fd;
+
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	if (0 != getaddrinfo(DiskHost, DiskPort, &hints, &res)) {
+		return falseblnr;
+	}
+	fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+	if (fd >= 0) {
+		tv.tv_sec = HTTP_TIMEOUT_S;
+		tv.tv_usec = 0;
+		(void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		(void) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		(void) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+		if (0 != connect(fd, res->ai_addr, res->ai_addrlen)) {
+			close(fd);
+			fd = -1;
+		}
+	}
+	freeaddrinfo(res);
+	HttpFd = fd;
+	return fd >= 0;
+}
+
+/* One GET on the kept-alive connection: the body, exactly *len bytes (at most max). */
+LOCALFUNC blnr HttpGet1(const char *path, ui3p out, ui5r max, ui5r *len)
+{
+	char req[512];
+	char head[4096];
+	int have = 0;
+	char *end = NULL;
+	char *cl;
+	long n;
+	ui5r got;
+	int status;
+
+	if (HttpFd < 0 && ! HttpConnect()) {
+		return falseblnr;
+	}
+	n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s\r\n\r\n", path, DiskHost);
+	if (n >= (long)sizeof(req) || send(HttpFd, req, n, MSG_NOSIGNAL) != n) {
+		return falseblnr;
+	}
+	while (end == NULL) {
+		ssize_t r = recv(HttpFd, head + have, sizeof(head) - 1 - have, 0);
+		if (r <= 0) {
+			return falseblnr;
+		}
+		have += r;
+		head[have] = 0;
+		end = strstr(head, "\r\n\r\n");
+		if (end == NULL && have >= (int)sizeof(head) - 1) {
+			return falseblnr;
+		}
+	}
+	*end = 0;
+	end += 4;
+	if (1 != sscanf(head, "HTTP/1.%*d %d", &status) || status != 200) {
+		return falseblnr; /* the connection is closed: its body is left unread */
+	}
+	for (cl = head; *cl != 0; ++cl) {
+		*cl = tolower((unsigned char)*cl); /* header names are case-blind */
+	}
+	cl = strstr(head, "\r\ncontent-length:");
+	if (cl == NULL) {
+		return falseblnr;
+	}
+	n = strtol(cl + 17, NULL, 10);
+	if (n < 0 || (ui5r)n > max) {
+		return falseblnr;
+	}
+	got = have - (end - head);
+	if (got > (ui5r)n) {
+		return falseblnr;
+	}
+	memcpy(out, end, got);
+	while (got < (ui5r)n) {
+		ssize_t r = recv(HttpFd, out + got, n - got, 0);
+		if (r <= 0) {
+			return falseblnr;
+		}
+		got += r;
+	}
+	*len = n;
+	return trueblnr;
+}
+
+/* A GET, on a fresh connection if the kept one fails (the server may have closed it). */
+LOCALFUNC blnr HttpGet(const char *path, ui3p out, ui5r max, ui5r *len)
+{
+	int tries;
+
+	for (tries = 0; tries < 2; ++tries) {
+		if (HttpGet1(path, out, max, len)) {
+			return trueblnr;
+		}
+		HttpClose();
+	}
+	fprintf(stderr, "rm1-minivmac: library disks: GET %s failed\n", path);
+	return falseblnr;
+}
+
+LOCALPROC UrlEncode(char *out, size_t max, const char *s)
+{
+	size_t o = 0;
+
+	for (; *s != 0 && o + 4 < max; ++s) {
+		unsigned char c = (unsigned char)*s;
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+			|| c == '.' || c == '-' || c == '_')
+		{
+			out[o++] = c;
+		} else {
+			o += snprintf(out + o, max - o, "%%%02X", c);
+		}
+	}
+	out[o] = 0;
+}
+
+/* Reads go through a cache of CHUNK-sized pieces: the Mac reads a few KB at a time. */
+#define CHUNK 0x10000
+#define NCHUNKS 64 /* 4 MB */
+typedef struct { int drive; ui5r index; ui5r len; ui5r used; ui3p data; } Chunk;
+LOCALVAR Chunk Chunks[NCHUNKS];
+LOCALVAR ui5r ChunkClock = 0;
+
+LOCALFUNC Chunk *GetChunk(tDrive d, ui5r index)
+{
+	Chunk *c;
+	Chunk *victim = &Chunks[0];
+	char name[300];
+	char path[400];
+	ui5r off = index * CHUNK;
+	ui5r want;
+	int i;
+
+	for (i = 0; i < NCHUNKS; ++i) {
+		c = &Chunks[i];
+		if (c->data != NULL && c->drive == (int)d && c->index == index) {
+			c->used = ++ChunkClock;
+			return c;
+		}
+		if (c->data == NULL || c->used < victim->used) {
+			victim = c;
+		}
+	}
+	if (victim->data == NULL) {
+		victim->data = (ui3p)malloc(CHUNK);
+		if (victim->data == NULL) {
+			return NULL;
+		}
+	}
+	victim->drive = -1;
+	want = RemoteSizes[d] - off;
+	if (want > CHUNK) {
+		want = CHUNK;
+	}
+	UrlEncode(name, sizeof(name), RemoteNames[d]);
+	(void) snprintf(path, sizeof(path), "/read?d=%s&o=%lu&n=%lu", name,
+		(unsigned long)off, (unsigned long)want);
+	if (! HttpGet(path, victim->data, CHUNK, &victim->len) || victim->len != want) {
+		return NULL;
+	}
+	victim->drive = d;
+	victim->index = index;
+	victim->used = ++ChunkClock;
+	return victim;
+}
+
+LOCALFUNC tMacErr RemoteTransfer(blnr IsWrite, ui3p Buffer, tDrive d,
+	ui5r Start, ui5r Count, ui5r *ActCount)
+{
+	ui5r done = 0;
+
+	if (IsWrite) {
+		return mnvm_wPrErr; /* library disks are read-only */
+	}
+	if (Start > RemoteSizes[d] || Count > RemoteSizes[d] - Start) {
+		return mnvm_miscErr;
+	}
+	while (done < Count) {
+		ui5r at = Start + done;
+		ui5r in = at % CHUNK;
+		ui5r n = Count - done;
+		Chunk *c = GetChunk(d, at / CHUNK);
+		if (c == NULL) {
+			break;
+		}
+		if (n > c->len - in) {
+			n = c->len - in;
+		}
+		memcpy(Buffer + done, c->data + in, n);
+		done += n;
+	}
+	if (nullpr != ActCount) {
+		*ActCount = done;
+	}
+	return (done == Count) ? mnvm_noErr : mnvm_miscErr;
+}
+
+LOCALPROC ForgetChunks(tDrive d)
+{
+	int i;
+
+	for (i = 0; i < NCHUNKS; ++i) {
+		if (Chunks[i].drive == (int)d) {
+			Chunks[i].drive = -1;
+			Chunks[i].used = 0;
+		}
+	}
+}
+
+/* Insert the server's disks after the local ones, locked. */
+LOCALPROC LoadRemoteImages(void)
+{
+	static ui3b list[16384];
+	ui5r len;
+	char *line;
+	char *save = NULL;
+	tDrive d;
+
+	if (DiskHost == NULL) {
+		return;
+	}
+	if (! HttpGet("/disks", list, sizeof(list) - 1, &len)) {
+		fprintf(stderr, "rm1-minivmac: library disks: can't reach %s:%s\n", DiskHost, DiskPort);
+		return;
+	}
+	list[len] = 0;
+	for (line = strtok_r((char *)list, "\n", &save); line != NULL;
+		line = strtok_r(NULL, "\n", &save))
+	{
+		char *sp = strchr(line, ' ');
+		unsigned long size;
+		if (sp == NULL) {
+			continue;
+		}
+		size = strtoul(line, NULL, 10);
+		if (size == 0 || size > 0x7FFFFFFF) {
+			continue;
+		}
+		if (! FirstFreeDisk(&d)) {
+			fprintf(stderr, "rm1-minivmac: library disks: no drive left for %s\n", sp + 1);
+			break;
+		}
+		RemoteNames[d] = strdup(sp + 1);
+		RemoteSizes[d] = (ui5r)size;
+		Drives[d] = NotAfileRef;
+		DiskInsertNotify(d, trueblnr);
+		fprintf(stderr, "rm1-minivmac: library disk %s (%lu KB, read only)\n", sp + 1, size / 1024);
 	}
 }
 
@@ -409,6 +718,9 @@ GLOBALOSGLUFUNC tMacErr vSonyTransfer(blnr IsWrite, ui3p Buffer,
 	FILE *refnum = Drives[Drive_No];
 	ui5r NewSony_Count = 0;
 
+	if (NULL != RemoteNames[Drive_No]) {
+		return RemoteTransfer(IsWrite, Buffer, Drive_No, Sony_Start, Sony_Count, Sony_ActCount);
+	}
 	if (0 == fseek(refnum, Sony_Start, SEEK_SET)) {
 		if (IsWrite) {
 			NewSony_Count = fwrite(Buffer, 1, Sony_Count, refnum);
@@ -431,6 +743,10 @@ GLOBALOSGLUFUNC tMacErr vSonyGetSize(tDrive Drive_No, ui5r *Sony_Count)
 	FILE *refnum = Drives[Drive_No];
 	long v;
 
+	if (NULL != RemoteNames[Drive_No]) {
+		*Sony_Count = RemoteSizes[Drive_No];
+		return mnvm_noErr;
+	}
 	if (0 == fseek(refnum, 0, SEEK_END)) {
 		v = ftell(refnum);
 		if (v >= 0) {
@@ -447,6 +763,12 @@ LOCALFUNC tMacErr vSonyEject0(tDrive Drive_No, blnr deleteit)
 	char *s = DriveNames[Drive_No];
 
 	DiskEjectedNotify(Drive_No);
+	if (NULL != RemoteNames[Drive_No]) {
+		ForgetChunks(Drive_No);
+		free(RemoteNames[Drive_No]);
+		RemoteNames[Drive_No] = NULL;
+		return mnvm_noErr;
+	}
 	fclose(refnum);
 	Drives[Drive_No] = NotAfileRef;
 	if (NULL != s) {
@@ -485,6 +807,9 @@ GLOBALOSGLUFUNC tMacErr vSonyGetName(tDrive Drive_No, tPbuf *r)
 	char *drivepath = DriveNames[Drive_No];
 	char *s;
 
+	if (NULL != RemoteNames[Drive_No]) {
+		return NativeTextToMacRomanPbuf(RemoteNames[Drive_No], r);
+	}
 	if (NULL == drivepath) {
 		return mnvm_miscErr;
 	}
@@ -528,7 +853,7 @@ LOCALFUNC blnr Sony_Insert1(char *drivepath, blnr silentfail)
 
 LOCALFUNC blnr Sony_InsertIth(int i)
 {
-	char s[16];
+	char s[24];
 
 	if ((i > 9) || ! FirstFreeDisk(nullpr)) {
 		return falseblnr;
@@ -890,8 +1215,13 @@ LOCALFUNC blnr ParseArgs(int argc, char **argv)
 			SpeedValue = (ui3b)atoi(argv[++i]);
 		} else if (0 == strcmp(argv[i], "--min-hold-ticks") && i + 1 < argc) {
 			MinHoldTicks = atoi(argv[++i]);
+		} else if (0 == strcmp(argv[i], "--disks-url") && i + 1 < argc) {
+			if (! ParseDisksUrl(argv[++i])) {
+				fprintf(stderr, "rm1-minivmac: --disks-url wants http://HOST:PORT\n");
+				return falseblnr;
+			}
 		} else {
-			fprintf(stderr, "usage: rm1-minivmac [--dir DIR] [--speed N] [--min-hold-ticks N]\n");
+			fprintf(stderr, "usage: rm1-minivmac [--dir DIR] [--speed N] [--min-hold-ticks N] [--disks-url URL]\n");
 			return falseblnr;
 		}
 	}
@@ -908,6 +1238,7 @@ int main(int argc, char **argv)
 		&& AllocMyMemory()
 		&& LoadMacRom()
 		&& LoadInitialImages()
+		&& (LoadRemoteImages(), trueblnr)
 		&& InitLocationDat()
 		&& WaitForRom())
 	{
@@ -918,6 +1249,7 @@ int main(int argc, char **argv)
 		MacMsgDisplayOff();
 	}
 	UnInitDrives();
+	HttpClose();
 	UnallocMyMemory();
 	CheckSavedMacMsg();
 	return 0;

@@ -244,8 +244,8 @@ fn cmd_mac(cfg: Config, args: &[String]) -> Res {
     let mut next: Box<dyn FnMut(u64) -> Result<Option<rm1_llm::mac::Frame>, String>> = if local {
         let (tx, rx) = mpsc::channel();
         let (input, irx) = mpsc::channel();
-        let (m, c) = (cfg.mac.clone(), cancel.clone());
-        std::thread::spawn(move || mac_local(0, &m, &tx, &c, irx));
+        let (m, c, net) = (cfg.mac.clone(), cancel.clone(), Net::new(cfg.wifi.clone()));
+        std::thread::spawn(move || mac_local(0, &m, &net, &tx, &c, irx));
         Box::new(move |_| {
             let _keep_it_running = &input;
             loop {
@@ -639,14 +639,27 @@ fn mac_input(cfg: &config::Mac, rx: Receiver<Vec<rm1_llm::mac::Input>>) {
 
 /// C12 (MAC-12): the Mac Plus on the tablet: `rm1-minivmac` as a child process, frames on its
 /// stdout, input on its stdin. When `rx` ends (Stop drops its sender) its stdin closes and it
-/// turns off; if it hasn't 3 s after the cancel, it is killed.
-fn mac_local(id: u64, cfg: &config::Mac, tx: &Sender<Msg>, cancel: &Cancel, rx: Receiver<Vec<rm1_llm::mac::Input>>) {
+/// turns off; if it hasn't 3 s after the cancel, it is killed. With library disks (MAC-16),
+/// Wi-Fi is held on while it runs; if the server can't be reached it starts without them.
+fn mac_local(id: u64, cfg: &config::Mac, net: &Net, tx: &Sender<Msg>, cancel: &Cancel, rx: Receiver<Vec<rm1_llm::mac::Input>>) {
     use rm1_llm::mac::{Event, State, proto};
     use std::io::Write as _;
     use std::process::{Command, Stdio};
     let send = |ev: Event| tx.send(Msg::Mac(id, ev)).is_ok();
+    let mut args = vec!["--dir".to_string(), cfg.dir.clone(), "--speed".into(), cfg.speed.to_string()];
+    let mut _wifi = None;
+    if !cfg.disks_url.is_empty() {
+        let (job, up) = net.up(&cfg.disks_url, &|s| {
+            send(Event::Status(s.into()));
+        });
+        _wifi = Some(job);
+        match up {
+            Ok(()) => args.extend(["--disks-url".to_string(), cfg.disks_url.clone()]),
+            Err(e) => eprintln!("rm1-llm: Mac Plus without its library disks: {e}"),
+        }
+    }
     let spawned = Command::new(&cfg.emulator)
-        .args(["--dir", &cfg.dir, "--speed", &cfg.speed.to_string()])
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -754,7 +767,8 @@ impl Platform for RealPlatform {
                         std::thread::spawn(move || mac_input(&cfg, rx));
                     }
                     rm1_llm::mac::Source::Local => {
-                        std::thread::spawn(move || mac_local(id, &cfg, &tx, &c, rx));
+                        let net = self.net.clone();
+                        std::thread::spawn(move || mac_local(id, &cfg, &net, &tx, &c, rx));
                     }
                 }
                 self.mac = Some(MacLink { cancel, input });

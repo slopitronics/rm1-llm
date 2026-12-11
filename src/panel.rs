@@ -69,8 +69,10 @@ pub struct View {
     pub web_button: bool,
     /// C11 (CL-1): the Claude switch: None = not shown, Some(on).
     pub claude: Option<bool>,
-    /// C12: show the Mac button.
+    /// C12: show the Mac button (the Mac Plus on the tablet, MAC-12).
     pub mac_button: bool,
+    /// C12: show the Mac-under-a-cloud button (Infinite Mac over the network).
+    pub mac_net_button: bool,
     /// C5 (WEB-4): a web page screen, filling `web_area`.
     pub web: Option<std::sync::Arc<Drawing>>,
 }
@@ -385,11 +387,15 @@ impl Panel {
         let items = if v.reading {
             vec![(Icon::Back, true)]
         } else {
-            vec![(Icon::Hide, true), (max.unwrap_or(Icon::Max), max.is_some()), (Icon::Pen, pen), (if v.claude == Some(true) { Icon::ClaudeOn } else { Icon::Claude }, v.claude.is_some()), (Icon::Wiki, v.wiki), (Icon::Web, v.web_button), (Icon::Mac, v.mac_button), (Icon::Ask, ask), (Icon::Trash, trash)]
+            vec![(Icon::Hide, true), (max.unwrap_or(Icon::Max), max.is_some()), (Icon::Pen, pen), (if v.claude == Some(true) { Icon::ClaudeOn } else { Icon::Claude }, v.claude.is_some()), (Icon::Wiki, v.wiki), (Icon::Web, v.web_button), (Icon::Mac, v.mac_button), (Icon::MacNet, v.mac_net_button), (Icon::Ask, ask), (Icon::Trash, trash)]
         };
+        // Half a button apart; closer when there are many, so they never reach [?] at the left.
+        let n = items.iter().filter(|i| i.1).count() as u32;
+        let room = close.x.saturating_sub(inset + d + d / 4);
+        let step = (d + d / 2).min(room / n.max(1)).max(d + 2);
         for (icon, on) in items {
             if on {
-                let x = out.last().unwrap().1.x - d - d / 2;
+                let x = out.last().unwrap().1.x.saturating_sub(step);
                 out.push((icon, Rect { x, ..close }));
             }
         }
@@ -465,8 +471,10 @@ pub enum Icon {
     ClaudeOn,
     /// An arrow pointing left: back (C6).
     Back,
-    /// A smiling computer: the classic Mac (C12).
+    /// A smiling computer: the classic Mac (C12), on the tablet.
     Mac,
+    /// A smaller one under a cloud: the Mac over the network (C12).
+    MacNet,
     /// Text buttons of the writing sub-panel.
     Clear,
     Cancel,
@@ -510,16 +518,40 @@ const MAC_PIXELS: [&str; 19] = [
     "################",
 ];
 
+/// The network Mac's button: a cloud over a smaller Mac, the same dot size as `MAC_PIXELS` at
+/// button size.
+const MAC_NET_PIXELS: [&str; 19] = [
+    "......###.......",
+    "....##...#.##...",
+    "..##......#..#..",
+    ".#............#.",
+    "#..............#",
+    ".##############.",
+    "................",
+    "...##########...",
+    "..#..........#..",
+    "..#.########.#..",
+    "..#.#......#.#..",
+    "..#.#.#..#.#.#..",
+    "..#.#......#.#..",
+    "..#.#.#..#.#.#..",
+    "..#.#..##..#.#..",
+    "..#.########.#..",
+    "..#..........#..",
+    "..#.#...####.#..",
+    "..############..",
+];
+
 /// Is the point (dx, dy) from the centre of a circle whose inside is `inner` in radius on a
-/// black dot of `MAC_PIXELS`? Dots are a whole number of screen pixels, so they stay crisp.
-fn mac_pixel(dx: f32, dy: f32, inner: f32) -> bool {
-    let (gw, gh) = (MAC_PIXELS[0].len() as f32, MAC_PIXELS.len() as f32);
+/// black dot of `grid`? Dots are a whole number of screen pixels, so they stay crisp.
+fn grid_pixel(grid: &[&str], dx: f32, dy: f32, inner: f32) -> bool {
+    let (gw, gh) = (grid[0].len() as f32, grid.len() as f32);
     let s = (inner * 2.0 * 0.78 / gh).floor().max(1.0);
     let (px, py) = ((dx + gw * s / 2.0) / s, (dy + gh * s / 2.0) / s);
     if px < 0.0 || py < 0.0 || px >= gw || py >= gh {
         return false;
     }
-    MAC_PIXELS[py as usize].as_bytes()[px as usize] == b'#'
+    grid[py as usize].as_bytes()[px as usize] == b'#'
 }
 
 /// Draw a round button with `icon` into a grey image `w` pixels wide. `filled` paints the disc
@@ -574,8 +606,8 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
             ((0.0, -0.4), (0.55, 0.8)),
             ((0.55, 0.8), (1.0, -0.7)),
         ],
-        // C12: a pixel grid instead (MAC_PIXELS).
-        Icon::Mac => &[],
+        // C12: pixel grids instead (MAC_PIXELS, MAC_NET_PIXELS).
+        Icon::Mac | Icon::MacNet => &[],
         // A four-point sparkle (C11).
         Icon::Claude | Icon::ClaudeOn => &[
             ((0.0, -1.25), (0.28, -0.28)),
@@ -656,7 +688,11 @@ pub fn draw_icon(img: &mut [u8], w: usize, r: Rect, icon: Icon, filled: bool) {
             let ring = dist >= rad - stroke;
             let glyph = segs.iter().any(|&((x0, y0), (x1, y1))| {
                 seg_dist(dx, dy, x0 * a, y0 * a, x1 * a, y1 * a) <= stroke / 2.0
-            }) || (icon == Icon::Mac && mac_pixel(dx, dy, rad - stroke));
+            }) || match icon {
+                Icon::Mac => grid_pixel(&MAC_PIXELS, dx, dy, rad - stroke),
+                Icon::MacNet => grid_pixel(&MAC_NET_PIXELS, dx, dy, rad - stroke),
+                _ => false,
+            };
             if icon == Icon::ClaudeOn {
                 // CL-1: switched on: a white sparkle in a black disc.
                 img[i] = if glyph && !ring { 255 } else { 0 };
@@ -707,13 +743,28 @@ mod tests {
         assert!((0.05..0.35).contains(&black), "face {:.0}% black", black * 100.0);
     }
 
+    #[test]
+    fn mac12_all_the_buttons_fit_the_status_row() {
+        let p = Panel::new(test_font(), 48.0, 40, 1404, 1872).unwrap();
+        let v = View { pen: true, question: true, ask: true, trash: true, claude: Some(false), wiki: true, web_button: true, mac_button: true, mac_net_button: true, max: Some(false), ..View::default() };
+        let b = p.status_buttons(&v);
+        assert_eq!(b.len(), 12);
+        let q = b.iter().find(|x| x.0 == Icon::Question).unwrap().1;
+        for (i, (_, r)) in b.iter().enumerate() {
+            for (_, o) in &b[i + 1..] {
+                assert!(r.x + r.w <= o.x || o.x + o.w <= r.x, "{r:?} overlaps {o:?}");
+            }
+            assert!(r.x >= q.x && r.x + r.w <= 1404);
+        }
+    }
+
     /// Writes every icon to `$RM1_ICONS` (a PNG) to look at: `RM1_ICONS=/tmp/icons.png cargo
     /// test icon_sheet -- --ignored`.
     #[test]
     #[ignore]
     fn icon_sheet() {
         let Ok(out) = std::env::var("RM1_ICONS") else { return };
-        let icons = [Icon::Close, Icon::Pen, Icon::Wiki, Icon::Web, Icon::Mac, Icon::Claude, Icon::ClaudeOn, Icon::Trash];
+        let icons = [Icon::Close, Icon::Pen, Icon::Wiki, Icon::Web, Icon::Mac, Icon::MacNet, Icon::Claude, Icon::ClaudeOn, Icon::Trash];
         let d = 88usize;
         let (w, h) = (d * icons.len() + 8 * (icons.len() + 1), d + 16);
         let mut img = vec![255u8; w * h];

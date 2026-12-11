@@ -137,6 +137,13 @@ pub struct Mac {
     pub dir: String,
     /// MAC-12: its speed: 0 = a real Mac Plus, 1 = 2×, … 5 = 32×, 6 = as fast as it goes.
     pub speed: u8,
+    /// MAC-17: open the Mac in landscape (the tablet turned a quarter left).
+    pub landscape: bool,
+    /// MAC-18: open the Mac at this zoom: 2, 3 or 4.
+    pub zoom: u32,
+    /// MAC-16: library disks, read-only over HTTP (tools/macdisk/), e.g.
+    /// `http://192.168.1.25:8094`. Empty: none.
+    pub disks_url: String,
     /// MAC-4: at least this long between fast updates of the Mac screen.
     pub fast_every_ms: u64,
     /// MAC-4: a clean refresh once the Mac has been still this long.
@@ -152,6 +159,9 @@ impl Default for Mac {
             emulator: "/home/root/rm1-llm/rm1-minivmac".into(),
             dir: "/home/root/rm1-llm/mac".into(),
             speed: 0,
+            disks_url: String::new(),
+            landscape: false,
+            zoom: 2,
             fast_every_ms: 120,
             clean_after_ms: 3000,
             move_every_ms: 40,
@@ -189,6 +199,8 @@ impl Mac {
             fast_every: Duration::from_millis(self.fast_every_ms),
             clean_after: Duration::from_millis(self.clean_after_ms),
             move_every: Duration::from_millis(self.move_every_ms),
+            orientation: if self.landscape { crate::mac::Orientation::Landscape } else { crate::mac::Orientation::Portrait },
+            zoom: self.zoom,
         }
     }
 }

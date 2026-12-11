@@ -1,8 +1,4 @@
 # rm1-llm
-<a href="https://slopitronics.github.io/rm1-llm/">
-  <img src="docs/gallery/rm1-llm_02.png" alt="rm1-llm walkthrough: click to open the slides">
-</a>
-
 
 Ask a local vision LLM about whatever is on the reMarkable 1 screen, and read the answer on the
 tablet. Circle something on a page, hold both thumbs in the top-left and bottom-right corners for

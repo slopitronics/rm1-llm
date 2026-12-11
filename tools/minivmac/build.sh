@@ -39,8 +39,9 @@ tar -xzf "$tgz" -C "$tree" --strip-components=1
 
 cd "$tree"
 gcc -O1 -o setup_t setup/tool.c
-# -m Plus: a Mac Plus. -sound 0: no sound (the tablet has none). The speed is our --speed.
-./setup_t -t "$target" -m Plus -sound 0 > setup.sh
+# -m Plus: a Mac Plus. -sound 0: no sound (the tablet has none). -drives 16: room for a
+# library (MAC-16; 6 by default). The speed is our --speed.
+./setup_t -t "$target" -m Plus -sound 0 -drives 16 > setup.sh
 bash setup.sh > /dev/null
 
 # Our glue has no window: drop the X11 headers from the generated platform config.

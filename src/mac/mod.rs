@@ -7,9 +7,12 @@
 //! come back (input to send, screen areas to paint and how to refresh them, leaving). The app
 //! carries them out; the threads that talk to the emulator live in `main.rs`.
 
+mod landscape;
 pub mod layout;
 pub mod proto;
+pub mod rotate;
 pub mod screen;
+pub mod viewport;
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -18,6 +21,7 @@ use crate::ink::PenFrame;
 use crate::panel::{Icon, Rect, draw_icon};
 use crate::touch::Contact;
 pub use layout::{BarButton, Board, Key, Layout};
+pub use rotate::{Orientation, Rotation};
 pub use proto::{Frame, Input, State};
 use screen::MacScreen;
 
@@ -128,11 +132,20 @@ pub struct Tuning {
     pub clean_after: Duration,
     /// At most one pointer move this often while the pen hovers.
     pub move_every: Duration,
+    /// MAC-17, MAC-18: which way up, and the zoom, on opening.
+    pub orientation: Orientation,
+    pub zoom: u32,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { fast_every: Duration::from_millis(120), clean_after: Duration::from_secs(3), move_every: Duration::from_millis(40) }
+        Tuning {
+            fast_every: Duration::from_millis(120),
+            clean_after: Duration::from_secs(3),
+            move_every: Duration::from_millis(40),
+            orientation: Orientation::Portrait,
+            zoom: 2,
+        }
     }
 }
 
@@ -164,6 +177,11 @@ struct Track {
 }
 
 pub struct Session {
+    /// MAC-17: the screen, and which way up the view is on it.
+    rotation: Rotation,
+    /// MAC-18.
+    zoom: u32,
+    icon: u32,
     source: Source,
     /// MAC-12: the other place a Mac can run, if there is one (a bar button switches to it).
     other: Option<Source>,
@@ -202,12 +220,19 @@ pub struct Session {
 }
 
 impl Session {
+    /// `screen`: the screen's size (portrait); `icon`: the round button size.
     pub fn new(now: Instant, screen: (u32, u32), icon: u32, tuning: Tuning, source: Source, other: Option<Source>) -> Session {
         let board = Board::Pad;
+        let rotation = Rotation { screen, orientation: tuning.orientation };
+        let zoom = if viewport::ZOOMS.contains(&tuning.zoom) { tuning.zoom } else { 2 };
+        let spec = layout::Spec { screen: rotation.view_size(), mac_size: DEFAULT_SIZE, icon, board, buttons: bar_buttons(other), zoom };
         Session {
+            rotation,
+            zoom,
+            icon,
             source,
             other,
-            layout: Layout::new(screen, DEFAULT_SIZE, icon, board, other.is_some()),
+            layout: Layout::new(&spec, rotation.orientation),
             board,
             tuning,
             mac: None,
@@ -235,8 +260,30 @@ impl Session {
         }
     }
 
+    /// Where things are, in the upright view (`rotation()` turns it to the screen).
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    pub fn rotation(&self) -> Rotation {
+        self.rotation
+    }
+
+    /// MAC-17, MAC-18: which way up and the zoom now (kept for the next opening).
+    pub fn view_prefs(&self) -> (Orientation, u32) {
+        (self.rotation.orientation, self.zoom)
+    }
+
+    /// Lay out again (new Mac size, way up or zoom); the window starts at the top-left.
+    fn relayout(&mut self) {
+        let mac_size = self.mac.as_ref().map_or(DEFAULT_SIZE, MacScreen::size);
+        let spec = layout::Spec { screen: self.rotation.view_size(), mac_size, icon: self.icon, board: self.board, buttons: bar_buttons(self.other), zoom: self.zoom };
+        self.layout = Layout::new(&spec, self.rotation.orientation);
+    }
+
+    /// A paint of view rectangle `r`, on the screen.
+    fn paint(&self, r: Rect, wave: Wave) -> Out {
+        Out::Paint { rect: self.rotation.to_screen(r), wave }
     }
 
     /// MAC-1: the first paint, the whole screen.
@@ -246,7 +293,7 @@ impl Session {
     }
 
     fn paint_all(&self) -> Out {
-        let (w, h) = self.layout.screen;
+        let (w, h) = self.rotation.screen;
         Out::Paint { rect: Rect { x: 0, y: 0, w, h }, wave: Wave::Full }
     }
 
@@ -280,7 +327,7 @@ impl Session {
                 if f.size != (0, 0) && self.mac.as_ref().map(MacScreen::size) != Some(f.size) {
                     // MAC-2: first frame, or the Mac changed size: lay out again, paint all.
                     self.mac = Some(MacScreen::new(f.size));
-                    self.layout = Layout::new(self.layout.screen, f.size, self.layout.buttons[0].1.w, self.board, self.other.is_some());
+                    self.relayout();
                     self.pending = None;
                     self.ghosts = false;
                     out.push(self.paint_all());
@@ -302,7 +349,7 @@ impl Session {
         let s = self.status();
         if s != self.shown_status {
             self.shown_status = s;
-            out.push(Out::Paint { rect: self.layout.bar, wave: Wave::Clean });
+            out.push(self.paint(self.layout.status, Wave::Clean));
         }
     }
 
@@ -314,12 +361,14 @@ impl Session {
                 self.last_fast = Some(now);
                 self.last_change = now;
                 self.ghosts = true;
-                self.paints += 1;
-                out.push(Out::Paint { rect: self.layout.on_screen(p), wave: Wave::Fast });
+                if let Some(r) = self.layout.view.on_screen(p) {
+                    self.paints += 1;
+                    out.push(self.paint(r, Wave::Fast));
+                }
             }
         } else if self.ghosts && now.duration_since(self.last_change) >= self.tuning.clean_after {
             self.ghosts = false;
-            out.push(Out::Paint { rect: self.layout.mac, wave: Wave::Clean });
+            out.push(self.paint(self.layout.view.area, Wave::Clean));
         }
     }
 
@@ -345,7 +394,14 @@ impl Session {
 
     /// MAC-7: fingers. `palm`: the pen is near (or just left): new contacts are a hand (CV-8).
     pub fn on_touch(&mut self, now: Instant, contacts: Vec<Contact>, palm: bool) -> Vec<Out> {
-        self.contacts = contacts;
+        let r = self.rotation;
+        self.contacts = contacts
+            .into_iter()
+            .map(|c| {
+                let (x, y) = r.to_view(c.x, c.y);
+                Contact { x, y, ..c }
+            })
+            .collect();
         self.update(now, palm)
     }
 
@@ -353,16 +409,19 @@ impl Session {
     /// Mac, its tip presses keys and buttons like a finger.
     pub fn on_pen(&mut self, now: Instant, f: PenFrame) -> Vec<Out> {
         let mut out = Vec::new();
+        let (x, y) = self.rotation.to_view(f.x, f.y);
         let finger_mouse = self.tracks.iter().any(|(&id, t)| id != PEN && t.hold == Hold::Mouse);
         if f.in_range
             && !f.down
             && !finger_mouse
-            && let Some(p) = self.layout.to_mac(f.x, f.y)
-            && let Some(ev) = self.queue_move(now, p)
+            && let Some(p) = self.layout.to_mac(x, y)
         {
-            out.push(Out::Send(ev));
+            self.follow(now, p, &mut out);
+            if let Some(ev) = self.queue_move(now, p) {
+                out.push(Out::Send(ev));
+            }
         }
-        self.pen_tip = (f.in_range && f.down).then_some((f.x, f.y));
+        self.pen_tip = (f.in_range && f.down).then_some((x, y));
         out.extend(self.update(now, false));
         out
     }
@@ -389,6 +448,19 @@ impl Session {
         self.tracks.clear();
         self.buttons.clear();
         if ev.is_empty() { Vec::new() } else { vec![Out::Send(ev)] }
+    }
+
+    /// MAC-18: the pointer near an edge of a cropped Mac moves the window; all of it is
+    /// painted again (fast; cleaned up once still, like any change).
+    fn follow(&mut self, now: Instant, p: (u16, u16), out: &mut Vec<Out>) {
+        if self.layout.view.follow(p) {
+            self.pending = None;
+            self.last_fast = Some(now);
+            self.last_change = now;
+            self.ghosts = true;
+            self.paints += 1;
+            out.push(self.paint(self.layout.view.area, Wave::Fast));
+        }
     }
 
     fn queue_move(&mut self, now: Instant, p: (u16, u16)) -> Option<Vec<Input>> {
@@ -443,6 +515,7 @@ impl Session {
                             let p = self.layout.to_mac_clamped(at.0, at.1);
                             if self.pointer != Some(p) {
                                 ev.extend(self.move_to(now, p));
+                                self.follow(now, p, &mut out);
                             }
                             hold
                         }
@@ -530,7 +603,31 @@ impl Session {
                 self.board = self.board.other();
                 self.layout.set_board(self.board);
                 self.latched.clear();
-                vec![Out::Paint { rect: Rect { y: self.layout.bar.y, h: self.layout.screen.1 - self.layout.bar.y, ..self.layout.bar }, wave: Wave::Clean }]
+                // The keys, and the button (its label changes too).
+                let button = self.layout.buttons.iter().find(|b| b.0 == BarButton::Board).map(|b| b.1);
+                vec![self.paint(screen::union(button, self.layout.pad), Wave::Clean)]
+            }
+            BarButton::Turn => {
+                // MAC-17: everything let go, laid out the other way, painted afresh.
+                let mut out = self.release_all();
+                self.rotation.orientation = self.rotation.orientation.other();
+                self.relayout();
+                self.pending = None;
+                self.ghosts = false;
+                out.push(self.paint_all());
+                out
+            }
+            BarButton::Zoom => {
+                // MAC-18: the next zoom; the window from the top-left again.
+                let i = viewport::ZOOMS.iter().position(|&z| z == self.zoom).map_or(0, |i| (i + 1) % viewport::ZOOMS.len());
+                self.zoom = viewport::ZOOMS[i];
+                self.relayout();
+                self.pending = None;
+                self.ghosts = false;
+                let button = self.layout.buttons.iter().find(|b| b.0 == BarButton::Zoom).map(|b| b.1);
+                let mut out = vec![self.paint(self.layout.view.area, Wave::Clean)];
+                out.extend(button.map(|b| self.paint(b, Wave::Clean)));
+                out
             }
             BarButton::Clean => {
                 self.ghosts = false;
@@ -547,49 +644,72 @@ impl Session {
 
     // --- painting ---------------------------------------------------------------------------
 
-    /// Grey pixels (0 black, 255 white) of screen rectangle `r`: the Mac (in whole Mac pixels:
-    /// `r` comes from `Out::Paint`), its frame, the bar and the keys that `r` holds.
+    /// Grey pixels (0 black, 255 white) of screen rectangle `r` (from `Out::Paint`), as they
+    /// go on the screen: drawn upright in the view, then turned (MAC-17).
     pub fn render(&self, r: Rect, labels: &dyn Labels) -> Vec<u8> {
+        let v = self.rotation.to_view_rect(r);
+        self.rotation.pixels_to_screen(v, self.render_view(v, labels))
+    }
+
+    /// Grey pixels of view rectangle `r`: the Mac (whole Mac pixels), its frame, the lines,
+    /// the status, buttons and keys that `r` holds.
+    fn render_view(&self, r: Rect, labels: &dyn Labels) -> Vec<u8> {
         let mut c = Canvas { r, px: vec![255; r.area()] };
         let l = &self.layout;
-        let m = l.mac;
         // A frame round the Mac, like a screen bezel.
+        let m = l.view.shown();
         let (bx, by) = (m.x.saturating_sub(10), m.y.saturating_sub(10));
-        c.outline(Rect { x: bx, y: by, w: (m.x + m.w + 10).min(l.screen.0) - bx, h: (m.y + m.h + 10).min(l.bar.y) - by }, 4);
-        if let (Some(mac), Some(i)) = (&self.mac, intersect(r, m)) {
-            let s = l.scale;
-            let mr = Rect { x: (i.x - m.x) / s, y: (i.y - m.y) / s, w: i.w.div_ceil(s), h: i.h.div_ceil(s) };
-            let mr = Rect { w: mr.w.min(mac.size().0 - mr.x), h: mr.h.min(mac.size().1 - mr.y), ..mr };
-            c.blit(l.on_screen(mr), &mac.grey(mr, s));
+        c.outline(Rect { x: bx, y: by, w: (m.x + m.w + 10).min(l.screen.0) - bx, h: (m.y + m.h + 10).min(l.screen.1) - by }, 4);
+        if let (Some(mac), Some(mr)) = (&self.mac, l.view.behind(r))
+            && let Some(at) = l.view.on_screen(mr)
+        {
+            c.blit(at, &mac.grey(mr, l.view.scale));
         }
-        if c.holds(l.bar) {
-            c.fill(Rect { h: 4, ..l.bar }, 0);
-            let left = l.buttons.iter().map(|b| b.1.x).min().unwrap_or(l.bar.w);
-            let text = Rect { x: l.bar.x + 32, y: l.bar.y + 4, w: left.saturating_sub(64), h: l.bar.h - 4 };
-            c.label(labels, text, &self.shown_status, false);
-            for &(b, br) in &l.buttons {
-                let name = match b {
-                    BarButton::Close => {
-                        c.icon(br, Icon::Close);
-                        continue;
-                    }
-                    BarButton::Board if self.board == Board::Pad => "Keys",
-                    BarButton::Board => "Pad",
-                    BarButton::Clean => "Clean",
-                    BarButton::Switch => self.other.map_or("", Source::short),
-                };
-                c.outline(br, 3);
-                c.label(labels, br, name, true);
+        for &rule in &l.rules {
+            c.fill(rule, 0);
+        }
+        if c.holds(l.status) {
+            c.label(labels, l.status, &self.shown_status, false);
+        }
+        let zoom = format!("{}×", self.zoom);
+        for &(b, br) in &l.buttons {
+            if !c.holds(br) {
+                continue;
             }
+            let name = match b {
+                BarButton::Close => {
+                    c.icon(br, Icon::Close);
+                    continue;
+                }
+                BarButton::Board if self.board == Board::Pad => "Keys",
+                BarButton::Board => "Pad",
+                BarButton::Clean => "Clean",
+                BarButton::Switch => self.other.map_or("", Source::short),
+                BarButton::Turn => "Turn",
+                BarButton::Zoom => zoom.as_str(),
+            };
+            c.outline(br, 3);
+            c.label(labels, br, name, true);
         }
-        if c.holds(l.pad) {
-            for &(k, kr) in &l.keys {
+        for &(k, kr) in &l.keys {
+            if c.holds(kr) {
                 c.outline(kr, 3);
                 c.label(labels, kr, k.label, true);
             }
         }
         c.px
     }
+}
+
+/// The bar's buttons: Close first.
+fn bar_buttons(other: Option<Source>) -> Vec<BarButton> {
+    use BarButton::*;
+    let mut b = vec![Close, Board, Clean];
+    if other.is_some() {
+        b.push(Switch);
+    }
+    b.extend([Zoom, Turn]);
+    b
 }
 
 /// A grey image of screen rectangle `r`, drawn in screen coordinates (clipped).

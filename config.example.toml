@@ -82,6 +82,9 @@ wait_s = 30           # how long a request waits for the server once Wi-Fi is on
 # emulator = "/home/root/rm1-llm/rm1-minivmac"   # the Mac Plus on the tablet (tools/minivmac/); missing: none
 # dir = "/home/root/rm1-llm/mac"   # its vMac.ROM (your own Mac Plus ROM) and disk1.dsk, disk2.dsk, …
 # speed = 0            # 0 = a real Mac Plus, 1 = 2×, … 6 = as fast as it goes
+# disks_url = "http://192.168.1.25:8094"   # library disks, read-only (tools/macdisk/); empty: none
+# landscape = false    # the first visit's way up (Turn on the bar switches; kept after)
+# zoom = 2             # the first visit's scale: 2, 3 or 4 (the zoom button cycles; kept after)
 # fast_every_ms = 120  # least time between fast (A2) updates of the Mac screen
 # clean_after_ms = 3000  # a clean refresh once the Mac has been still this long
 # move_every_ms = 40   # at most one pointer move this often while the pen hovers
